@@ -129,6 +129,7 @@ target_link_libraries(baryte_kernels
 
 add_library(baryte_runtime_kv_cache STATIC
   csrc/runtime/kv_cache/contiguous_kv_cache.cpp
+  csrc/runtime/kv_cache/paged_kv_cache_manager.cpp
 )
 
 target_include_directories(baryte_runtime_kv_cache
@@ -384,6 +385,10 @@ if(BARYTE_BUILD_TESTS)
       GTest::gtest_main
   )
   gtest_discover_tests(baryte_attention_tests)
+
+  add_executable(baryte_paged_kv_cache_tests tests/cpp/paged_kv_cache_test.cpp)
+  target_link_libraries(baryte_paged_kv_cache_tests PRIVATE baryte_runtime_kv_cache GTest::gtest_main)
+  gtest_discover_tests(baryte_paged_kv_cache_tests)
 
   add_executable(baryte_moe_kernels_tests
     tests/cpp/moe_kernels_test.cu
