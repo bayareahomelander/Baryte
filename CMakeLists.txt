@@ -97,6 +97,7 @@ if(BARYTE_BUILD_TOOLS)
 endif()
 
 add_library(baryte_kernels STATIC
+  csrc/kernels/attention/paged_attention.cu
   csrc/kernels/attention/ref_attention.cu
   csrc/kernels/moe/ref_moe.cu
   csrc/kernels/moe/router_topk.cu
@@ -291,6 +292,9 @@ if(BARYTE_BUILD_BENCHMARKS)
   add_executable(baryte_bench_fused_norm benchmarks/micro/bench_fused_norm.cu)
   target_link_libraries(baryte_bench_fused_norm PRIVATE baryte_bench_core baryte_runtime_kv_cache)
 
+  add_executable(baryte_bench_paged_attention benchmarks/micro/bench_paged_attention.cu)
+  target_link_libraries(baryte_bench_paged_attention PRIVATE baryte_bench_core baryte_kernels)
+
   add_executable(baryte_bench_moe_router benchmarks/micro/bench_moe_router.cu)
   target_link_libraries(baryte_bench_moe_router PRIVATE baryte_bench_core baryte_kernels)
 
@@ -390,6 +394,10 @@ if(BARYTE_BUILD_TESTS)
       GTest::gtest_main
   )
   gtest_discover_tests(baryte_attention_tests)
+
+  add_executable(baryte_paged_attention_tests tests/cpp/paged_attention_test.cu)
+  target_link_libraries(baryte_paged_attention_tests PRIVATE baryte_runtime_kv_cache GTest::gtest_main)
+  gtest_discover_tests(baryte_paged_attention_tests)
 
   add_executable(baryte_paged_kv_cache_tests tests/cpp/paged_kv_cache_test.cpp)
   target_link_libraries(baryte_paged_kv_cache_tests PRIVATE baryte_runtime_kv_cache GTest::gtest_main)

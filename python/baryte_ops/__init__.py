@@ -535,6 +535,26 @@ def _gemm_fp16_fake(
     return torch.empty((m, n), dtype=a.dtype, device=a.device)
 
 
+@torch.library.register_fake("baryte::paged_attention")
+def _paged_attention_fake(q, cache, block_tables, seq_lens, cu_seqlens_q=None):
+    torch._check(q.is_cuda and q.is_contiguous() and q.dtype == torch.float16)
+    torch._check(q.ndim == 3 and q.shape[0] > 0 and 0 < q.shape[1] <= 32767 and q.shape[2] == 128)
+    for t in (cache, block_tables, seq_lens):
+        torch._check(t.device == q.device and t.is_contiguous())
+    torch._check(cache.dtype == torch.float16 and cache.ndim == 5)
+    torch._check(cache.shape[0] == 2 and cache.shape[1] > 0 and cache.shape[2] == 16)
+    torch._check(cache.shape[4] == 128 and q.shape[1] in (cache.shape[3], 8 * cache.shape[3]))
+    torch._check(block_tables.dtype == seq_lens.dtype == torch.int32)
+    torch._check(block_tables.ndim == 2 and block_tables.shape[1] > 0)
+    torch._check(seq_lens.shape == (block_tables.shape[0],) and seq_lens.shape[0] > 0)
+    if cu_seqlens_q is None:
+        torch._check(q.shape[0] == seq_lens.shape[0])
+    else:
+        torch._check(cu_seqlens_q.device == q.device and cu_seqlens_q.is_contiguous())
+        torch._check(cu_seqlens_q.dtype == torch.int32 and cu_seqlens_q.shape == (seq_lens.shape[0] + 1,))
+    return q.new_empty(q.shape)
+
+
 @torch.library.register_fake("baryte::ref_prefill_attention")
 def _ref_prefill_attention_fake(
     q: torch.Tensor,
@@ -1563,6 +1583,21 @@ def gemm_fp16(
     return torch.ops.baryte.gemm_fp16(a, b, trans_a, trans_b, alpha, beta, c)
 
 
+def paged_attention(
+    q: torch.Tensor,
+    cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Causal FP16 attention over a scattered cache [2, blocks, 16, KV, 128].
+
+    Each packed query chunk is the suffix of its row's total KV length.
+    Omit cumulative query offsets for one-token-per-sequence decode.
+    """
+    return torch.ops.baryte.paged_attention(q, cache, block_tables, seq_lens, cu_seqlens_q)
+
+
 def ref_prefill_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1835,6 +1870,7 @@ __all__ = [
     "qk_norm",
     "qk_norm_rope_scatter",
     "residual_rmsnorm",
+    "paged_attention",
     "ref_decode_attention",
     "ref_moe_fp16",
     "ref_prefill_attention",

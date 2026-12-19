@@ -12,6 +12,7 @@
 #include <tuple>
 #include <vector>
 
+#include "kernels/attention/paged_attention.h"
 #include "kernels/attention/ref_attention.h"
 #include "kernels/elementwise/embedding.h"
 #include "kernels/elementwise/fused_norm.h"
@@ -547,6 +548,55 @@ at::Tensor gemm_fp16_cuda(const at::Tensor& a, const at::Tensor& b, bool trans_a
   baryte::kernels::launch_cublas_gemm_f16(
       handle, half_ptr(a_c), half_ptr(b_c), half_ptr_mut(out), m, n, k_a, trans_a, trans_b,
       static_cast<float>(alpha), static_cast<float>(beta), stream);
+  return out;
+}
+
+at::Tensor paged_attention_cuda(const at::Tensor& q, const at::Tensor& cache,
+                                const at::Tensor& block_tables, const at::Tensor& seq_lens,
+                                const std::optional<at::Tensor>& cu_seqlens_q) {
+  using Layer = baryte::kernels::PagedKVLayerF16;
+  for (const auto* t : {&q, &cache, &block_tables, &seq_lens}) {
+    TORCH_CHECK(t->is_cuda() && t->device() == q.device() && t->is_contiguous(),
+                "paged_attention requires contiguous tensors on one CUDA device");
+  }
+  TORCH_CHECK(q.scalar_type() == at::kHalf && q.dim() == 3 && q.size(0) > 0 &&
+                  q.size(0) <= INT_MAX && q.size(1) > 0 && q.size(1) <= 32767 &&
+                  q.size(2) == Layer::kHeadDim,
+              "Expected FP16 q [tokens, q_heads, 128]");
+  TORCH_CHECK(cache.scalar_type() == at::kHalf && cache.dim() == 5 && cache.size(0) == 2 &&
+                  cache.size(1) > 0 && cache.size(1) <= INT_MAX / Layer::kBlockSize + 1 &&
+                  cache.size(2) == Layer::kBlockSize && cache.size(3) > 0 &&
+                  (cache.size(3) == q.size(1) || cache.size(3) * 8 == q.size(1)) &&
+                  cache.size(4) == Layer::kHeadDim,
+              "Expected FP16 cache [2, blocks, 16, kv_heads, 128] for MHA or 8:1 GQA");
+  TORCH_CHECK(block_tables.scalar_type() == at::kInt && block_tables.dim() == 2 &&
+                  block_tables.size(0) > 0 && block_tables.size(0) <= INT_MAX &&
+                  block_tables.size(1) > 0 && block_tables.size(1) <= INT_MAX &&
+                  seq_lens.scalar_type() == at::kInt && seq_lens.dim() == 1 &&
+                  seq_lens.size(0) == block_tables.size(0),
+              "Expected int32 block_tables [sequences, pages] and seq_lens [sequences]");
+  if (cu_seqlens_q) {
+    TORCH_CHECK(cu_seqlens_q->device() == q.device() && cu_seqlens_q->is_contiguous() &&
+                    cu_seqlens_q->scalar_type() == at::kInt && cu_seqlens_q->dim() == 1 &&
+                    cu_seqlens_q->size(0) == seq_lens.size(0) + 1,
+                "Expected contiguous int32 cu_seqlens_q [sequences + 1] on the query device");
+  } else {
+    TORCH_CHECK(q.size(0) == seq_lens.size(0), "Decode requires one query per sequence");
+  }
+  const c10::cuda::CUDAGuard guard(q.device());
+  auto out = at::empty(q.sizes(), q.options());
+  auto* keys = reinterpret_cast<__half*>(cache.data_ptr<at::Half>());
+  const baryte::kernels::PagedAttentionF16 args{
+      half_ptr(q),
+      {keys, keys + cache.numel() / 2, static_cast<int>(cache.size(1)), static_cast<int>(cache.size(3))},
+      block_tables.data_ptr<std::int32_t>(), seq_lens.data_ptr<std::int32_t>(),
+      cu_seqlens_q ? cu_seqlens_q->data_ptr<std::int32_t>() : nullptr, half_ptr_mut(out),
+      static_cast<int>(q.size(0)), static_cast<int>(q.size(1)), static_cast<int>(seq_lens.size(0)),
+      static_cast<int>(block_tables.size(1))};
+  const auto bytes = baryte::kernels::paged_attention_workspace_bytes(args);
+  auto tmp = at::empty({static_cast<std::int64_t>(bytes)}, q.options().dtype(at::kByte));
+  baryte::kernels::launch_paged_attention_f16(args, tmp.data_ptr(), bytes,
+                                              at::cuda::getCurrentCUDAStream().stream());
   return out;
 }
 
@@ -1515,6 +1565,9 @@ TORCH_LIBRARY(baryte, m) {
       "gemm_fp16(Tensor a, Tensor b, bool trans_a=False, bool trans_b=False, "
       "float alpha=1.0, float beta=0.0, Tensor? c=None) -> Tensor");
   m.def(
+      "paged_attention(Tensor q, Tensor cache, Tensor block_tables, Tensor seq_lens, "
+      "Tensor? cu_seqlens_q=None) -> Tensor");
+  m.def(
       "ref_prefill_attention(Tensor q, Tensor k, Tensor v, int past_len=0, "
       "float scale=0.0, bool causal=True) -> Tensor");
   m.def(
@@ -1576,6 +1629,7 @@ TORCH_LIBRARY_IMPL(baryte, CUDA, m) {
   m.impl("embedding", &baryte_ops::embedding_cuda);
   m.impl("linear_fp16", &baryte_ops::linear_fp16_cuda);
   m.impl("gemm_fp16", &baryte_ops::gemm_fp16_cuda);
+  m.impl("paged_attention", &baryte_ops::paged_attention_cuda);
   m.impl("ref_prefill_attention", &baryte_ops::ref_prefill_attention_cuda);
   m.impl("ref_decode_attention", &baryte_ops::ref_decode_attention_cuda);
   m.impl("kv_cache_append", &baryte_ops::kv_cache_append_cuda);
