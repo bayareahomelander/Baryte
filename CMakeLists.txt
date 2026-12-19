@@ -105,6 +105,7 @@ add_library(baryte_kernels STATIC
   csrc/kernels/moe/down_scatter.cu
   csrc/kernels/moe/moe_forward.cu
   csrc/kernels/elementwise/vector_add.cu
+  csrc/kernels/elementwise/fused_norm.cu
   csrc/kernels/elementwise/rmsnorm.cu
   csrc/kernels/elementwise/qk_norm.cu
   csrc/kernels/elementwise/rope.cu
@@ -130,6 +131,7 @@ target_link_libraries(baryte_kernels
 add_library(baryte_runtime_kv_cache STATIC
   csrc/runtime/kv_cache/contiguous_kv_cache.cpp
   csrc/runtime/kv_cache/paged_kv_cache_manager.cpp
+  csrc/runtime/kv_cache/paged_kv_pool.cu
 )
 
 target_include_directories(baryte_runtime_kv_cache
@@ -286,6 +288,9 @@ if(BARYTE_BUILD_BENCHMARKS)
       baryte_kernels
   )
 
+  add_executable(baryte_bench_fused_norm benchmarks/micro/bench_fused_norm.cu)
+  target_link_libraries(baryte_bench_fused_norm PRIVATE baryte_bench_core baryte_runtime_kv_cache)
+
   add_executable(baryte_bench_moe_router benchmarks/micro/bench_moe_router.cu)
   target_link_libraries(baryte_bench_moe_router PRIVATE baryte_bench_core baryte_kernels)
 
@@ -389,6 +394,10 @@ if(BARYTE_BUILD_TESTS)
   add_executable(baryte_paged_kv_cache_tests tests/cpp/paged_kv_cache_test.cpp)
   target_link_libraries(baryte_paged_kv_cache_tests PRIVATE baryte_runtime_kv_cache GTest::gtest_main)
   gtest_discover_tests(baryte_paged_kv_cache_tests)
+
+  add_executable(baryte_fused_norm_tests tests/cpp/fused_norm_test.cu)
+  target_link_libraries(baryte_fused_norm_tests PRIVATE baryte_runtime_kv_cache GTest::gtest_main)
+  gtest_discover_tests(baryte_fused_norm_tests)
 
   add_executable(baryte_moe_kernels_tests
     tests/cpp/moe_kernels_test.cu

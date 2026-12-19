@@ -89,6 +89,39 @@ def _rmsnorm_fake(
     return torch.empty(x.shape, dtype=x.dtype, device=x.device)
 
 
+@torch.library.register_fake("baryte::residual_rmsnorm")
+def _residual_rmsnorm_fake(x, residual, weight, eps):
+    out = _rmsnorm_fake(x, weight, eps)
+    torch._check(x.shape == residual.shape and x.dtype == residual.dtype)
+    torch._check(x.device == residual.device and math.isfinite(eps))
+    torch._check(all(t.is_contiguous() for t in (x, residual, weight)))
+    torch._check(x.shape[-1] % 8 == 0 and x.shape[-1] <= 4096)
+    return torch.empty_like(x), out
+
+
+@torch.library.register_fake("baryte::qk_norm_rope_scatter")
+def _qk_norm_rope_scatter_fake(qkv, qw, kw, positions, cos, sin, slots, cache, eps, per_head):
+    torch._check(qkv.is_cuda and math.isfinite(eps) and eps >= 0)
+    for t in (qw, kw, positions, cos, sin, slots, cache):
+        torch._check(t.device == qkv.device and t.is_contiguous())
+    torch._check(qkv.dtype == qw.dtype == kw.dtype == cache.dtype == torch.float16)
+    torch._check(positions.dtype == torch.int64 and slots.dtype == torch.int32)
+    torch._check(cos.dtype == sin.dtype == torch.float32)
+    torch._check(cache.ndim == 5 and cache.shape[0] == 2 and cache.shape[1] > 0)
+    torch._check(cache.shape[2] == 16 and cache.shape[4] == 128)
+    torch._check(qkv.ndim == 3 and qkv.shape[2] == 128 and qkv.stride()[1:] == (128, 1))
+    torch._check(qkv.stride(0) >= qkv.shape[1] * 128 and qkv.stride(0) % 2 == 0)
+    kv = cache.shape[3]
+    q = qkv.shape[1] - 2 * kv
+    torch._check(kv > 0 and 0 < q <= (32767 if per_head else 32) and q % kv == 0)
+    torch._check(qw.shape == (128 if per_head else q * 128,))
+    torch._check(kw.shape == (128 if per_head else kv * 128,))
+    torch._check(positions.shape == slots.shape == (qkv.shape[0],))
+    torch._check(cos.ndim == 2 and cos.shape == sin.shape and cos.shape[1] == 64)
+    torch._check(cos.shape[0] > 0)
+    return qkv.new_empty((qkv.shape[0], q, 128))
+
+
 @torch.library.register_fake("baryte::qk_norm")
 def _qk_norm_fake(
     q: torch.Tensor,
@@ -1400,6 +1433,39 @@ def rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.T
     return torch.ops.baryte.rmsnorm(x, weight, eps)
 
 
+def residual_rmsnorm(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the FP16 residual sum and its RMSNorm.
+
+    Inputs must be contiguous and 16-byte aligned with width a multiple of 8 up to 4096.
+    """
+    return torch.ops.baryte.residual_rmsnorm(x, residual, weight, eps)
+
+
+def qk_norm_rope_scatter(
+    qkv: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    positions: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    slots: torch.Tensor,
+    cache: torch.Tensor,
+    eps: float = 1e-5,
+    per_head: bool = False,
+) -> torch.Tensor:
+    """Return rotated Q and write K/V into cache [2, blocks, 16, KV, 128].
+
+    QKV is packed [T, Q + 2*KV, 128] with optional trailing row padding.
+    Supply unique writable int32 slots. Invalid slots or positions yield NaN
+    queries and skip both writes for that token.
+    """
+    return torch.ops.baryte.qk_norm_rope_scatter(
+        qkv, qw, kw, positions, cos, sin, slots, cache, eps, per_head
+    )
+
+
 def qk_norm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1767,6 +1833,8 @@ __all__ = [
     "library_path",
     "linear_fp16",
     "qk_norm",
+    "qk_norm_rope_scatter",
+    "residual_rmsnorm",
     "ref_decode_attention",
     "ref_moe_fp16",
     "ref_prefill_attention",

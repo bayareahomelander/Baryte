@@ -14,6 +14,7 @@
 
 #include "kernels/attention/ref_attention.h"
 #include "kernels/elementwise/embedding.h"
+#include "kernels/elementwise/fused_norm.h"
 #include "kernels/elementwise/qk_norm.h"
 #include "kernels/elementwise/rmsnorm.h"
 #include "kernels/elementwise/rope.h"
@@ -98,6 +99,74 @@ at::Tensor rmsnorm_cuda(const at::Tensor& x, const at::Tensor& weight, double ep
 
   baryte::kernels::launch_rmsnorm_f16(half_ptr(x_c), half_ptr(w_c), half_ptr_mut(out),
                                       num_rows, hidden_size, static_cast<float>(eps), stream);
+  return out;
+}
+
+std::tuple<at::Tensor, at::Tensor> residual_rmsnorm_cuda(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor& weight, double eps) {
+  for (const auto* t : {&x, &residual, &weight}) {
+    TORCH_CHECK(t->is_cuda() && t->device() == x.device() && t->scalar_type() == at::kHalf &&
+                    t->is_contiguous(),
+                "residual_rmsnorm requires contiguous FP16 tensors on one CUDA device");
+  }
+  TORCH_CHECK(x.dim() >= 1 && x.sizes() == residual.sizes() && weight.dim() == 1 &&
+                  x.size(-1) == weight.numel() && weight.numel() > 0 && weight.numel() <= 4096 &&
+                  x.numel() / weight.numel() <= INT_MAX,
+              "Invalid residual_rmsnorm shape");
+  const c10::cuda::CUDAGuard guard(x.device());
+  auto sum = at::empty(x.sizes(), x.options());
+  auto out = at::empty(x.sizes(), x.options());
+  baryte::kernels::launch_residual_rmsnorm_f16(
+      half_ptr(x), half_ptr(residual), half_ptr(weight), half_ptr_mut(sum), half_ptr_mut(out),
+      static_cast<int>(x.numel() / weight.numel()), static_cast<int>(weight.numel()),
+      static_cast<float>(eps), at::cuda::getCurrentCUDAStream().stream());
+  return {sum, out};
+}
+
+at::Tensor qk_norm_rope_scatter_cuda(
+    const at::Tensor& qkv, const at::Tensor& qw, const at::Tensor& kw,
+    const at::Tensor& positions, const at::Tensor& cos, const at::Tensor& sin,
+    const at::Tensor& slots, at::Tensor& cache, double eps, bool per_head) {
+  using Layer = baryte::kernels::PagedKVLayerF16;
+  constexpr int d = Layer::kHeadDim;
+  for (const auto* t : {&qkv, &qw, &kw, &positions, &cos, &sin, &slots}) {
+    TORCH_CHECK(t->is_cuda() && t->device() == cache.device() &&
+                    (t == &qkv || t->is_contiguous()) && !cache.is_alias_of(*t),
+                "Expected CUDA inputs on the cache device, contiguous metadata and separate cache");
+  }
+  TORCH_CHECK(qkv.scalar_type() == at::kHalf && qw.scalar_type() == at::kHalf &&
+                  kw.scalar_type() == at::kHalf && cache.scalar_type() == at::kHalf &&
+                  positions.scalar_type() == at::kLong && slots.scalar_type() == at::kInt &&
+                  cos.scalar_type() == at::kFloat && sin.scalar_type() == at::kFloat,
+              "Expected FP16 data, int64 positions, int32 slots and FP32 RoPE tables");
+  TORCH_CHECK(cache.is_contiguous() && cache.dim() == 5 && cache.size(0) == 2 &&
+                  cache.size(1) > 0 && cache.size(1) <= INT_MAX / Layer::kBlockSize + 1 &&
+                  cache.size(2) == Layer::kBlockSize && cache.size(3) > 0 &&
+                  cache.size(3) <= 32767 && cache.size(4) == d,
+              "Expected cache [2, blocks, 16, kv_heads, 128]");
+  TORCH_CHECK(qkv.dim() == 3 && qkv.size(2) == d && qkv.stride(2) == 1 &&
+                  qkv.stride(1) == d && qkv.size(0) <= INT_MAX,
+              "Expected packed QKV [tokens, q_heads + 2 * kv_heads, 128]");
+  const auto tokens = qkv.size(0);
+  const auto kv = cache.size(3);
+  const auto q = qkv.size(1) - 2 * kv;
+  TORCH_CHECK(q > 0 && q <= 32767 && qw.dim() == 1 && kw.dim() == 1 &&
+                  qw.numel() == (per_head ? d : q * d) && kw.numel() == (per_head ? d : kv * d) &&
+                  positions.dim() == 1 && positions.numel() == tokens && slots.dim() == 1 &&
+                  slots.numel() == tokens && cos.dim() == 2 && cos.sizes() == sin.sizes() &&
+                  cos.size(1) == d / 2,
+              "Invalid QK weights, positions, slots or RoPE table shape");
+  const c10::cuda::CUDAGuard guard(qkv.device());
+  auto out = at::empty({tokens, q, d}, qkv.options());
+  auto* keys = half_ptr_mut(cache);
+  baryte::kernels::launch_qk_norm_rope_scatter_f16(
+      {half_ptr(qkv), qkv.stride(0), half_ptr(qw), half_ptr(kw), positions.data_ptr<std::int64_t>(),
+       {cos.data_ptr<float>(), sin.data_ptr<float>(), cos.size(0), d},
+       slots.data_ptr<std::int32_t>(),
+       {keys, keys + cache.numel() / 2, static_cast<int>(cache.size(1)), static_cast<int>(kv)},
+       half_ptr_mut(out), static_cast<int>(tokens), static_cast<int>(q), static_cast<float>(eps),
+       per_head},
+      at::cuda::getCurrentCUDAStream().stream());
   return out;
 }
 
@@ -1424,6 +1493,9 @@ at::Tensor w4a16_linear_cuda(const at::Tensor& x, const at::Tensor& qweight,
 TORCH_LIBRARY(baryte, m) {
   m.def("vector_add(Tensor a, Tensor b) -> Tensor");
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
+  m.def("residual_rmsnorm(Tensor x, Tensor residual, Tensor weight, float eps) -> (Tensor, Tensor)");
+  m.def("qk_norm_rope_scatter(Tensor qkv, Tensor qw, Tensor kw, Tensor positions, Tensor cos, "
+        "Tensor sin, Tensor slots, Tensor(a!) cache, float eps, bool per_head) -> Tensor");
   m.def(
       "qk_norm(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, int num_q_heads, "
       "int num_kv_heads, int head_dim, float eps, bool per_head) -> (Tensor, Tensor)");
@@ -1493,6 +1565,8 @@ TORCH_LIBRARY(baryte, m) {
 TORCH_LIBRARY_IMPL(baryte, CUDA, m) {
   m.impl("vector_add", &baryte_ops::vector_add_cuda);
   m.impl("rmsnorm", &baryte_ops::rmsnorm_cuda);
+  m.impl("residual_rmsnorm", &baryte_ops::residual_rmsnorm_cuda);
+  m.impl("qk_norm_rope_scatter", &baryte_ops::qk_norm_rope_scatter_cuda);
   m.impl("qk_norm", &baryte_ops::qk_norm_cuda);
   m.impl("rope", &baryte_ops::rope_cuda);
   m.impl("build_rope_tables", &baryte_ops::build_rope_tables_cuda);
