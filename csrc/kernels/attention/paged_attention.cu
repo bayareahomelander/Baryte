@@ -5,7 +5,7 @@
 #include <limits>
 #include <stdexcept>
 
-#include "kernels/common/cuda_utils.cuh"
+#include "kernels/attention/kv_decode.cuh"
 
 namespace baryte::kernels {
 namespace {
@@ -19,34 +19,14 @@ constexpr float Scale = 0.12751743082459868f;  // log2(e) / sqrt(128)
 constexpr float NegInf = -std::numeric_limits<float>::infinity();
 constexpr int MaxSplits = 128;
 
-struct Row {
-  const int* table;
-  int visible;
-};
+using kv_detail::HalfPage;
+using kv_detail::Row;
+using kv_detail::row_for;
 
-// Launch by packed token, not by (sequence, max_chunk_size). No work or
-// output races from padded rows, including when offsets change under replay.
-__device__ __forceinline__ Row row_for(const Args& p, int token) {
-  int seq = token, remaining = 0, chunk = 1;
-  if (const int* offsets = p.cu_seqlens_q) {
-    int lo = 0, hi = p.sequences;
-    while (lo + 1 < hi) {
-      const int mid = (lo + hi) / 2;
-      if (offsets[mid] <= token) lo = mid;
-      else hi = mid;
-    }
-    seq = lo;
-    const int begin = offsets[seq], end = offsets[seq + 1];
-    if (begin < 0 || begin > token || end <= token || end > p.tokens ||
-        offsets[0] != 0 || offsets[p.sequences] != p.tokens)
-      return {nullptr, 0};
-    chunk = end - begin;
-    remaining = end - token - 1;
-  }
-  const int n = p.seq_lens[seq];
-  if (n < chunk || n > p.table_stride * Page) return {nullptr, 0};
-  return {p.block_tables + std::size_t(seq) * p.table_stride, n - remaining};
-}
+struct QuantizedArgs : QuantizedBatch {
+  const __half* q;
+  __half* out;
+};
 
 // Keep LSE in two parts, max + log2(sum), so a large common score cannot
 // round away the normalization. Partial numerators are relative to max.
@@ -108,9 +88,8 @@ struct Grouped {
       q[i] = reinterpret_cast<const uint4*>(query + (lane >> 2) * D)[4 * i + (lane & 3)];
   }
 
-  template <bool Tail>
-  __device__ __forceinline__ void update(const __half* keys, const __half* values,
-                                         int stride, int count, int lane) {
+  template <bool Tail, class View>
+  __device__ __forceinline__ void update(View page, int count, int lane) {
     const int g = lane >> 2, l = lane & 3;
     uint4 k[2][4], v[2][4];
 #pragma unroll
@@ -119,10 +98,10 @@ struct Grouped {
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         k[j][i] = Tail && t >= count ? uint4{} :
-            reinterpret_cast<const uint4*>(keys + t * stride)[4 * i + l];
+            page.template load<true>(t, 4 * i + l);
         const int u = l * 2 + (i & 1) + (i >> 1) * 8;
         v[j][i] = Tail && u >= count ? uint4{} :
-            reinterpret_cast<const uint4*>(values + u * stride)[8 * j + g];
+            page.template load<false>(u, 8 * j + g);
       }
     }
 
@@ -238,9 +217,8 @@ struct PerHead {
       unpack(reinterpret_cast<const uint4*>(query)[8 * j + (lane & 7)], q + 8 * j);
   }
 
-  template <bool Tail>
-  __device__ __forceinline__ void update(const __half* keys, const __half* values,
-                                         int stride, int count, int lane) {
+  template <bool Tail, class View>
+  __device__ __forceinline__ void update(View page, int count, int lane) {
     float s[4]{};
     uint4 v[4][2];
 #pragma unroll
@@ -251,9 +229,9 @@ struct PerHead {
       for (int j = 0; j < 2; ++j) {
         const int idx = 8 * j + (lane & 7);
         unpack(Tail && t >= count ? uint4{} :
-                   reinterpret_cast<const uint4*>(keys + t * stride)[idx], k + 8 * j);
+                   page.template load<true>(t, idx), k + 8 * j);
         v[i][j] = Tail && t >= count ? uint4{} :
-            reinterpret_cast<const uint4*>(values + t * stride)[idx];
+            page.template load<false>(t, idx);
       }
 #pragma unroll
       for (int j = 0; j < 16; ++j) s[i] += k[j] * q[j];
@@ -304,8 +282,8 @@ struct PerHead {
   }
 };
 
-template <typename Tile, int Group, bool Split>
-__global__ void paged_kernel(Args p, float* scratch, int splits) {
+template <typename Tile, int Group, bool Split, class View, class Batch>
+__global__ void paged_kernel(Batch p, float* scratch, int splits) {
   const int token = blockIdx.x;
   const int group = blockIdx.y;
   const int split = blockIdx.z;
@@ -325,12 +303,30 @@ __global__ void paged_kernel(Args p, float* scratch, int splits) {
       bad = true;
       break;
     }
-    const std::size_t base = std::size_t(id) * Page * stride + kv * D;
     const int live = row.visible - page * Page;
-    if (live >= Page)
-      tile.template update<false>(p.cache.keys + base, p.cache.values + base, stride, Page, lane);
-    else
-      tile.template update<true>(p.cache.keys + base, p.cache.values + base, stride, live, lane);
+    HalfPage fp;
+    if constexpr (std::is_same_v<View, HalfPage>) {
+      const std::size_t base = std::size_t(id) * Page * stride + kv * D;
+      fp = {p.cache.keys + base, p.cache.values + base, stride};
+    } else {
+      const auto c = p.cache;
+      if (!c.ring_pages || live - Page >= c.window) {
+        const auto index = std::size_t(id) * c.kv_heads + kv;
+        const View packed{c.records + index * kv_record_bytes(View::format)};
+        if constexpr (View::format != KVFormat::kKivi) {
+          if (live < Page) {
+            tile.template update<true>(packed, live, lane);
+            continue;
+          }
+        }
+        tile.template update<false>(packed, Page, lane);
+        continue;
+      }
+      const auto* k = kv_detail::recent_page(c, row.seq, page) + kv * D;
+      fp = {k, k + kv_detail::plane_size(c), stride};
+    }
+    if (live >= Page) tile.template update<false>(fp, Page, lane);
+    else tile.template update<true>(fp, live, lane);
   }
   Partial part{};
   if constexpr (Split)
@@ -340,8 +336,8 @@ __global__ void paged_kernel(Args p, float* scratch, int splits) {
 
 // One CTA per 64 output elements. Each warp computes one head's LSE
 // weights, then streams a disjoint set of splits. The final order is fixed.
-template <int Group>
-__global__ void reduce_lse(Args p, float* scratch, int splits) {
+template <int Group, class Batch>
+__global__ void reduce_lse(Batch p, float* scratch, int splits) {
   constexpr int Warps = 8;
   __shared__ float weights[Group][MaxSplits + 1];
   __shared__ float2 sums[Warps][32];
@@ -407,7 +403,8 @@ struct Plan {
   std::size_t bytes;
 };
 
-Plan plan(const Args& p) {
+template <class Batch>
+Plan plan(const Batch& p, Variant variant) {
   const int kv = p.cache.kv_heads;
   if (p.tokens <= 0 || p.q_heads <= 0 || p.q_heads > 32767 || p.tokens > INT_MAX / p.q_heads ||
       kv <= 0 || (p.q_heads != kv && p.q_heads != 8LL * kv) ||
@@ -415,11 +412,11 @@ Plan plan(const Args& p) {
       p.sequences <= 0 || p.sequences > INT_MAX / 2 ||
       (!p.cu_seqlens_q && p.tokens != p.sequences) ||
       p.table_stride <= 0 || p.table_stride > INT_MAX / Page - MaxSplits ||
-      p.variant < Variant::kPerHead || p.variant > Variant::kAuto)
+      variant < Variant::kPerHead || variant > Variant::kAuto)
     throw std::invalid_argument("Invalid paged attention dimensions or variant");
-  const bool grouped = kv != p.q_heads && p.variant >= Variant::kGrouped;
+  const bool grouped = kv != p.q_heads && variant >= Variant::kGrouped;
   int splits = 1;
-  if (p.variant == Variant::kAuto || p.variant == Variant::kPerHeadSplit) {
+  if (variant == Variant::kAuto || variant == Variant::kPerHeadSplit) {
     const int groups = p.tokens * (grouped ? kv : p.q_heads);
     // Stop partitioning when the query grid itself supplies enough warps.
     // Grouped warps have eight times the output traffic per partial.
@@ -431,24 +428,15 @@ Plan plan(const Args& p) {
   return {grouped, splits, bytes};
 }
 
-struct Range {
-  const void* ptr;
-  std::size_t bytes;
+using Range = kv_detail::Span;
 
-  bool overlaps(Range other) const {
-    const auto a = reinterpret_cast<std::uintptr_t>(ptr);
-    const auto b = reinterpret_cast<std::uintptr_t>(other.ptr);
-    return bytes && other.bytes && (a <= b ? b - a < bytes : a - b < other.bytes);
-  }
-};
-
-template <typename Tile, int Group>
-void launch(const Args& p, float* scratch, int splits, cudaStream_t stream) {
+template <typename Tile, int Group, class View = HalfPage, class Batch>
+void launch(const Batch& p, float* scratch, int splits, cudaStream_t stream) {
   const dim3 grid(p.tokens, p.q_heads / Group, splits);
   if (splits == 1) {
-    paged_kernel<Tile, Group, false><<<grid, 32, 0, stream>>>(p, scratch, splits);
+    paged_kernel<Tile, Group, false, View><<<grid, 32, 0, stream>>>(p, scratch, splits);
   } else {
-    paged_kernel<Tile, Group, true><<<grid, 32, 0, stream>>>(p, scratch, splits);
+    paged_kernel<Tile, Group, true, View><<<grid, 32, 0, stream>>>(p, scratch, splits);
     BARYTE_CUDA_CHECK_LAST();
     reduce_lse<Group><<<dim3(grid.x, grid.y, D * Group / 64), 256, 0, stream>>>(p, scratch, splits);
   }
@@ -457,10 +445,10 @@ void launch(const Args& p, float* scratch, int splits, cudaStream_t stream) {
 
 }  // namespace
 
-std::size_t paged_attention_workspace_bytes(const Args& p) { return plan(p).bytes; }
+std::size_t paged_attention_workspace_bytes(const Args& p) { return plan(p, p.variant).bytes; }
 
 void launch_paged_attention_f16(const Args& p, void* workspace, std::size_t bytes, cudaStream_t stream) {
-  const Plan cfg = plan(p);
+  const Plan cfg = plan(p, p.variant);
   if (bytes < cfg.bytes || (cfg.bytes && (!workspace || !is_aligned(workspace, 16))) ||
       !p.q || !p.cache.keys || !p.cache.values || !p.out || !p.seq_lens || !p.block_tables ||
       !is_aligned(p.q, 16) || !is_aligned(p.out, 16) || !is_aligned(p.cache.keys, 16) ||
@@ -484,6 +472,32 @@ void launch_paged_attention_f16(const Args& p, void* workspace, std::size_t byte
   auto* scratch = static_cast<float*>(workspace);
   if (cfg.grouped) launch<Grouped, 8>(p, scratch, cfg.splits, stream);
   else launch<PerHead, 1>(p, scratch, cfg.splits, stream);
+}
+
+std::size_t quantized_attention_workspace_bytes(const QuantizedBatch& p) {
+  kv_detail::validate(p);
+  return plan(p, Variant::kAuto).bytes;
+}
+
+void launch_quantized_attention(const QuantizedBatch& batch, const __half* q, __half* out,
+                                void* workspace, std::size_t bytes, cudaStream_t stream) {
+  kv_detail::validate(batch);
+  const auto cfg = plan(batch, Variant::kAuto);
+  if (bytes < cfg.bytes || !kv_detail::aligned(q, 16))
+    throw std::invalid_argument("Invalid quantized attention Q or scratch size");
+  const auto n = std::size_t(batch.tokens) * batch.q_heads * D * sizeof(__half);
+  kv_detail::validate_buffers(batch, {out, n}, {workspace, cfg.bytes}, {{q, n}}, false);
+  const QuantizedArgs p{batch, q, out};
+  auto* tmp = static_cast<float*>(workspace);
+  auto run = [&]<KVFormat F>() {
+    if (cfg.grouped) launch<Grouped, 8, kv_detail::PackedPage<F>>(p, tmp, cfg.splits, stream);
+    else launch<PerHead, 1, kv_detail::PackedPage<F>>(p, tmp, cfg.splits, stream);
+  };
+  switch (p.cache.format) {
+    case KVFormat::kInt8: run.template operator()<KVFormat::kInt8>(); break;
+    case KVFormat::kInt4: run.template operator()<KVFormat::kInt4>(); break;
+    case KVFormat::kKivi: run.template operator()<KVFormat::kKivi>(); break;
+  }
 }
 
 }  // namespace baryte::kernels

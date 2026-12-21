@@ -45,6 +45,8 @@ def _resolve_library_path() -> Path:
 _LIBRARY_PATH = _resolve_library_path()
 torch.ops.load_library(str(_LIBRARY_PATH))
 
+from .quantized_kv import allocate_quantized_kv, quantized_attention, quantized_scatter
+
 
 @torch.library.register_fake("baryte::vector_add")
 def _vector_add_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -1871,6 +1873,9 @@ __all__ = [
     "qk_norm_rope_scatter",
     "residual_rmsnorm",
     "paged_attention",
+    "allocate_quantized_kv",
+    "quantized_attention",
+    "quantized_scatter",
     "ref_decode_attention",
     "ref_moe_fp16",
     "ref_prefill_attention",

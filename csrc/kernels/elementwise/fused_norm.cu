@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "kernels/common/cuda_utils.cuh"
+#include "kernels/elementwise/qk_transform.cuh"
 
 namespace baryte::kernels {
 namespace {
@@ -14,16 +15,8 @@ constexpr int kD = PagedKVLayerF16::kHeadDim;
 constexpr int kPage = PagedKVLayerF16::kBlockSize;
 static_assert(kD == 4 * kWarpSize);
 
-__device__ __forceinline__ float norm2(__half2 x) {
-  const float2 v = __half22float2(x);
-  return v.x * v.x + v.y * v.y;
-}
-
-__device__ __forceinline__ __half2 normalize(__half2 x, __half2 w, float inv) {
-  const float2 v = __half22float2(x);
-  const float2 weight = __half22float2(w);
-  return __floats2half2_rn(weight.x * (v.x * inv), weight.y * (v.y * inv));
-}
+using norm_detail::norm2;
+using norm_detail::normalize;
 
 // Keep all eight sums live across the reduction. Each matrix is touched once,
 // including when the caller recycles both inputs as outputs.
@@ -60,33 +53,10 @@ __global__ void residual_rmsnorm_kernel(const uint4* x, const uint4* residual, c
   }
 }
 
-// One warp owns the 32 half2 pairs of a NeoX head. Preserve the original
-// half2 reduction order: the first and second halves were separate warps,
-// and a width above 1024 accumulated additional heads eight apart.
-template <bool PerHead>
-__device__ __forceinline__ float reduce_heads(float a, float b) {
-  a = warp_reduce_sum(a);
-  b = warp_reduce_sum(b);
-  if constexpr (PerHead) {
-    return __shfl_sync(kFullWarpMask, a + b, 0);
-  } else {
-    __shared__ float sums[16];
-    const unsigned lane = threadIdx.x % 32;
-    if (lane == 0) {
-      sums[2 * (threadIdx.x / 32)] = a;
-      sums[2 * (threadIdx.x / 32) + 1] = b;
-    }
-    __syncthreads();
-    const float v = lane < blockDim.x / 16 ? sums[lane] : 0.0f;
-    return __shfl_sync(kFullWarpMask, warp_reduce_sum(v), 0);
-  }
-}
-
 template <bool PerHead, int Rounds>
 __global__ void qk_norm_rope_scatter_kernel(QKNormRopeScatterF16 p) {
   const int token = blockIdx.x;
   const int task = blockIdx.y;
-  const int lane = threadIdx.x % 32;
   const int kv = p.cache.kv_heads;
   const int q_tasks = PerHead ? p.q_heads : 1;
   const bool is_q = task < q_tasks;
@@ -98,54 +68,23 @@ __global__ void qk_norm_rope_scatter_kernel(QKNormRopeScatterF16 p) {
                      slot < static_cast<std::int64_t>(p.cache.blocks) * kPage;
   if (!valid && !is_q) return;
 
-  const auto* src = reinterpret_cast<const __half2*>(
-      p.qkv + token * p.token_stride + (is_q ? 0 : p.q_heads * kD));
-  const auto* weights = reinterpret_cast<const __half2*>(is_q ? p.q_weight : p.k_weight);
+  const auto* input = p.qkv + token * p.token_stride + (is_q ? 0 : p.q_heads * kD);
   auto* dst = reinterpret_cast<__half2*>(
       is_q ? p.q_out + static_cast<std::int64_t>(token) * p.q_heads * kD
            : p.cache.keys + slot * kv * kD);
-  float2 c{}, s{};
-  if (valid) {
-    c = reinterpret_cast<const float2*>(p.tables.cos_table)[pos * 32 + lane];
-    s = reinterpret_cast<const float2*>(p.tables.sin_table)[pos * 32 + lane];
-  }
-  __half2 a[Rounds], b[Rounds];
-  float lo = 0.0f, hi = 0.0f;
-#pragma unroll
-  for (int i = 0; i < Rounds; ++i) {
-    const int h = first + i * 8;
-    if (PerHead || h < heads) {
-      const int j = h * 64 + lane;
-      a[i] = src[j];
-      b[i] = src[j + 32];
-      lo += norm2(a[i]);
-      hi += norm2(b[i]);
-      if (!is_q) {
-        auto* v = reinterpret_cast<__half2*>(p.cache.values + slot * kv * kD);
-        v[j] = src[kv * 64 + j];
-        v[j + 32] = src[kv * 64 + j + 32];
-      }
-    }
-  }
-  const float sq = reduce_heads<PerHead>(lo, hi);
-  const float inv = rsqrtf(sq / (PerHead ? kD : heads * kD) + p.eps);
-#pragma unroll
-  for (int i = 0; i < Rounds; ++i) {
-    const int h = first + i * 8;
-    if (PerHead || h < heads) {
-      const int j = h * 64 + lane;
-      const int w = PerHead ? lane : j;
-      // Round to FP16 exactly where the unfused QK norm stored its output.
-      const float2 x = __half22float2(normalize(a[i], weights[w], inv));
-      const float2 y = __half22float2(normalize(b[i], weights[w + 32], inv));
-      if (valid) {
-        dst[j] = __floats2half2_rn(x.x * c.x - y.x * s.x, x.y * c.y - y.y * s.y);
-        dst[j + 32] = __floats2half2_rn(y.x * c.x + x.x * s.x, y.y * c.y + x.y * s.y);
-      } else {
-        dst[j] = dst[j + 32] = __float2half2_rn(CUDART_NAN_F);
-      }
-    }
-  }
+  norm_detail::transform<PerHead, Rounds>(
+      input, is_q ? p.q_weight : p.k_weight, p.tables, pos, first, heads, p.eps, valid,
+      [=](int h, int lane, __half2 lo, __half2 hi) {
+        const int j = h * 64 + lane;
+        dst[j] = lo;
+        dst[j + 32] = hi;
+        if (!is_q) {
+          auto* v = reinterpret_cast<__half2*>(p.cache.values + slot * kv * kD);
+          auto* src = reinterpret_cast<const __half2*>(input + kv * kD);
+          v[j] = src[j];
+          v[j + 32] = src[j + 32];
+        }
+      });
 }
 
 bool aligned(const void* p, int bytes) { return p && is_aligned(p, bytes); }

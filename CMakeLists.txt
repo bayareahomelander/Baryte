@@ -98,6 +98,7 @@ endif()
 
 add_library(baryte_kernels STATIC
   csrc/kernels/attention/paged_attention.cu
+  csrc/kernels/attention/quantized_scatter.cu
   csrc/kernels/attention/ref_attention.cu
   csrc/kernels/moe/ref_moe.cu
   csrc/kernels/moe/router_topk.cu
@@ -226,6 +227,7 @@ if(BARYTE_BUILD_PYTHON_OPS)
 
   add_library(baryte_ops_ext SHARED
     python/baryte_ops/csrc/ops.cpp
+    python/baryte_ops/csrc/quantized_kv.cpp
   )
   set_target_properties(baryte_ops_ext PROPERTIES
     OUTPUT_NAME "_baryte_ops"
@@ -291,6 +293,9 @@ if(BARYTE_BUILD_BENCHMARKS)
 
   add_executable(baryte_bench_fused_norm benchmarks/micro/bench_fused_norm.cu)
   target_link_libraries(baryte_bench_fused_norm PRIVATE baryte_bench_core baryte_runtime_kv_cache)
+
+  add_executable(baryte_bench_quantized_kv benchmarks/micro/bench_quantized_kv.cu)
+  target_link_libraries(baryte_bench_quantized_kv PRIVATE baryte_bench_core baryte_kernels)
 
   add_executable(baryte_bench_paged_attention benchmarks/micro/bench_paged_attention.cu)
   target_link_libraries(baryte_bench_paged_attention PRIVATE baryte_bench_core baryte_kernels)
@@ -394,6 +399,10 @@ if(BARYTE_BUILD_TESTS)
       GTest::gtest_main
   )
   gtest_discover_tests(baryte_attention_tests)
+
+  add_executable(baryte_quantized_kv_tests tests/cpp/quantized_kv_test.cu)
+  target_link_libraries(baryte_quantized_kv_tests PRIVATE baryte_kernels GTest::gtest_main)
+  gtest_discover_tests(baryte_quantized_kv_tests)
 
   add_executable(baryte_paged_attention_tests tests/cpp/paged_attention_test.cu)
   target_link_libraries(baryte_paged_attention_tests PRIVATE baryte_runtime_kv_cache GTest::gtest_main)
