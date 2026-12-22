@@ -166,6 +166,21 @@ target_link_libraries(baryte_runtime_model
     baryte_runtime_loader
 )
 
+add_library(baryte_runtime_scheduler STATIC
+  csrc/runtime/scheduler/scheduler.cpp
+  csrc/runtime/scheduler/serving_engine.cpp
+)
+
+target_include_directories(baryte_runtime_scheduler
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/csrc
+)
+
+target_link_libraries(baryte_runtime_scheduler
+  PUBLIC
+    baryte_runtime_model
+)
+
 if(BARYTE_BUILD_TOOLS)
   add_executable(baryte_verify_layers
     csrc/tools/verify_layers_main.cpp
@@ -184,7 +199,7 @@ if(BARYTE_BUILD_TOOLS)
   )
 
   add_executable(baryte_verify_paged csrc/tools/verify_paged_main.cu)
-  target_link_libraries(baryte_verify_paged PRIVATE baryte_runtime_model)
+  target_link_libraries(baryte_verify_paged PRIVATE baryte_runtime_scheduler)
 endif()
 
 if(BARYTE_BUILD_PYTHON_OPS)
@@ -305,6 +320,9 @@ if(BARYTE_BUILD_BENCHMARKS)
 
   add_executable(baryte_bench_paged_forward benchmarks/micro/bench_paged_forward.cu)
   target_link_libraries(baryte_bench_paged_forward PRIVATE baryte_bench_core baryte_runtime_model)
+
+  add_executable(baryte_bench_chunked_prefill benchmarks/serving/bench_chunked_prefill.cu)
+  target_link_libraries(baryte_bench_chunked_prefill PRIVATE baryte_bench_core baryte_runtime_scheduler)
 
   add_executable(baryte_bench_moe_router benchmarks/micro/bench_moe_router.cu)
   target_link_libraries(baryte_bench_moe_router PRIVATE baryte_bench_core baryte_kernels)
@@ -458,6 +476,10 @@ if(BARYTE_BUILD_TESTS)
   add_executable(baryte_paged_forward_tests tests/cpp/paged_forward_test.cu)
   target_link_libraries(baryte_paged_forward_tests PRIVATE baryte_runtime_model GTest::gtest_main)
   gtest_discover_tests(baryte_paged_forward_tests)
+
+  add_executable(baryte_scheduler_tests tests/cpp/scheduler_test.cu)
+  target_link_libraries(baryte_scheduler_tests PRIVATE baryte_runtime_scheduler GTest::gtest_main)
+  gtest_discover_tests(baryte_scheduler_tests)
 
   if(BARYTE_BUILD_BENCHMARKS)
     add_executable(baryte_bench_tests

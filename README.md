@@ -23,22 +23,26 @@ kernels and the checkpoint format may change.
   down projection with atomic or deterministic scatter-reduce.
 - **A paged KV cache** in FP16, INT8, INT4 or KIVI-style INT4 with an FP16 window of
   recent tokens. Prefill chunks and decodes of different sequences share one batch,
-  and with W4A16 experts a decode step never waits for the host.
+  and with W4A16 experts the model forward never waits for the host.
+- **Continuous batching** through `ServingEngine`: a scheduler that adds prompt chunks
+  to the active decodes under a token budget per step, so a long prompt does not stall
+  them, and that preempts and replays sequences when KV pages run out.
 - **Offline quantization tools** that write Baryte's `baryte_w4a16_v1` format:
   a streaming round-to-nearest and local AWQ quantizer, and a repacker for existing
   AWQ and GPTQ checkpoints.
 
-Not yet: there is no request scheduler. The runtime runs batches of unequal
-sequences, but `baryte_generate` serves one prompt at a time. Generation defaults to
-the slower reference path; `--kv` selects the paged one. The fused pipeline needs W4A16
-experts and 64 or 128 of them, and other models use the reference MoE block.
+Not yet: continuous batching is a C++ class without a server or command-line front end,
+and `baryte_generate` serves one prompt at a time. Tokens are sampled on the host, which
+waits for the logits in every step. Generation defaults to the slower reference path;
+`--kv` selects the paged one. The fused pipeline needs W4A16 experts and 64 or 128 of
+them, and other models use the reference MoE block.
 
 ### Design
 
 The code is split into two layers that never depend on PyTorch:
 
 - `csrc/kernels`: CUDA kernels (attention, normalization, RoPE, MoE, W4A16).
-- `csrc/runtime`: the safetensors loader, KV cache, transformer model and sampler.
+- `csrc/runtime`: the safetensors loader, KV cache, transformer model, sampler and scheduler.
 
 Thin `torch.library` bindings live only in `python/baryte_ops`. They exist so
 kernels can be tested against PyTorch and benchmarked against other baselines.
@@ -72,7 +76,7 @@ To build only the C++/CUDA parts, add `-DBARYTE_BUILD_PYTHON_OPS=OFF`.
 | `BARYTE_BUILD_TESTS` | ON | C++/CUDA unit tests (GoogleTest) |
 | `BARYTE_BUILD_TOOLS` | ON | `baryte_generate`, `baryte_verify_layers`, `baryte_device_info` |
 | `BARYTE_BUILD_PYTHON_OPS` | ON | PyTorch bindings (`python/baryte_ops`) |
-| `BARYTE_BUILD_BENCHMARKS` | ON | CUDA microbenchmarks |
+| `BARYTE_BUILD_BENCHMARKS` | ON | CUDA benchmarks |
 | `BARYTE_CUDA_LINEINFO` | ON | Line info for Nsight profiling |
 
 Set `CMAKE_CUDA_ARCHITECTURES` to build for other GPUs, for example
@@ -136,11 +140,12 @@ Pass `--help` to any tool for all of its options.
 | --- | --- |
 | `csrc/core` | CUDA error checking, RAII memory and stream wrappers, logging |
 | `csrc/kernels` | CUDA kernels (no PyTorch dependency) |
-| `csrc/runtime` | Loader, KV cache, transformer model and sampler |
+| `csrc/runtime` | Loader, KV cache, transformer model, sampler and scheduler |
 | `csrc/tools` | Command-line programs |
 | `python/baryte_ops` | `torch.library` bindings for the kernels |
 | `python/tools` | Quantizer, repacker, tokenizer bridge, test-model generator, real-model audit |
 | `python/eval` | Parity metrics and the MoE quantization study |
 | `benchmarks/micro` | CUDA microbenchmarks, roofline and Nsight helpers |
+| `benchmarks/serving` | Token latency and prefill chunk size under the scheduler |
 | `tests` | C++ (GoogleTest) and Python (pytest) tests |
 | `docs/profiling` | Profiling and study reports (Markdown) with their raw audit and study results (JSON) |

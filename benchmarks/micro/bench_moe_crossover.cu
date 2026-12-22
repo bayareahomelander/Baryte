@@ -246,7 +246,8 @@ struct CliOptions {
   std::string audit_dir{"docs/profiling"};
   std::string out_path;
   std::string model_filter{"all"};  // olmoe | qwen3 | all
-  std::string suite_filter{"all"};  // real | zipf | all
+  std::string suite_filter{"all"};  // real | zipf | all | chunks
+  std::string counts_path;          // measured expert counts for the chunks suite
   int warmup_iters{8};
   int measure_iters{31};
   bool warmup_overridden{false};
@@ -298,7 +299,7 @@ const char* method_name(Method m) noexcept {
 }
 
 struct ShapePlan {
-  std::string suite;   // "real" | "zipf"
+  std::string suite;   // "real" | "zipf" | "chunks"
   std::string regime;  // e.g. "real_L12_med", "zipf_s1.0", "collapse"
   int batch_size{0};
   std::vector<std::int32_t> target_ids;
@@ -515,7 +516,7 @@ struct ModelContext {
   std::vector<std::int32_t> h_cursor;
 
   ModelContext(const ModelSpec& model_spec, int max_batch, int max_m_pad, int sm_count,
-               bool alloc_baselines, cudaStream_t stream)
+               bool alloc_baselines, bool alloc_padded, cudaStream_t stream)
       : spec(model_spec),
         gu_shape(compute_w4a16_packed_shape(2 * model_spec.intermediate, model_spec.hidden,
                                             kW4A16GroupSize)),
@@ -612,6 +613,9 @@ struct ModelContext {
       h_offsets.assign(e + 1, 0);
       h_cursor.assign(e, 0);
 
+    }
+
+    if (alloc_padded) {
       // 6. Padded scratch buffers (sized to actual max_m_pad <= 256; padded_out aliases padded_in)
       const std::size_t mp = static_cast<std::size_t>((std::max)(max_m_pad, 1));
       d_padded_io.allocate(e * mp * h * sizeof(__half));
@@ -936,6 +940,29 @@ struct ModelContext {
 // Shape plan builders (real audit layers + synthetic Zipf & collapse)
 // ---------------------------------------------------------------------------
 
+// Top-8 routes with exactly these expert counts. Each token takes the eight experts with the most
+// assignments left, which always works out for counts that came from top-8 routing.
+std::vector<std::int32_t> routes_from_counts(std::vector<int> counts, int tokens,
+                                             std::uint32_t seed) {
+  std::vector<std::int32_t> experts(counts.size()), order(static_cast<std::size_t>(tokens));
+  std::iota(experts.begin(), experts.end(), 0);
+  std::iota(order.begin(), order.end(), 0);
+  std::mt19937 rng(seed);
+  std::shuffle(order.begin(), order.end(), rng);
+  std::vector<std::int32_t> ids(static_cast<std::size_t>(tokens) * kTopK);
+  for (const int t : order) {
+    std::partial_sort(experts.begin(), experts.begin() + kTopK, experts.end(),
+                      [&](int a, int b) { return counts[a] != counts[b] ? counts[a] > counts[b] : a < b; });
+    for (int k = 0; k < kTopK; ++k) {
+      BARYTE_CHECK(--counts[experts[k]] >= 0, "Expert counts do not come from top-8 routing");
+      ids[static_cast<std::size_t>(t) * kTopK + k] = experts[k];
+    }
+  }
+  BARYTE_CHECK(std::all_of(counts.begin(), counts.end(), [](int c) { return c == 0; }),
+               "Expert counts do not add up to eight per token");
+  return ids;
+}
+
 std::vector<ShapePlan> build_shapes_for_model(const ModelSpec& model, const CliOptions& opts) {
   std::vector<ShapePlan> shapes;
   const std::filesystem::path audit_path =
@@ -952,6 +979,26 @@ std::vector<ShapePlan> build_shapes_for_model(const ModelSpec& model, const CliO
     sp.target_ids = std::move(target_ids);
     shapes.push_back(std::move(sp));
   };
+
+  if (opts.suite_filter == "chunks") {
+    // One `layer,tokens,count_0,...` row per prefill chunk of a real prompt.
+    std::ifstream in(opts.counts_path);
+    BARYTE_CHECK(in.is_open(), "Cannot open --counts file: " + opts.counts_path);
+    for (std::string line; std::getline(in, line);) {
+      std::replace(line.begin(), line.end(), ',', ' ');
+      std::istringstream fields(line);
+      int layer = 0, tokens = 0;
+      std::vector<int> counts(static_cast<std::size_t>(model.experts));
+      fields >> layer >> tokens;
+      for (int& c : counts) fields >> c;
+      BARYTE_CHECK(static_cast<bool>(fields) && tokens > 0, "Malformed --counts row: " + line);
+      add_shape("chunks", "real_L" + std::to_string(layer), tokens,
+                routes_from_counts(counts, tokens, static_cast<std::uint32_t>(layer * 8191 + tokens)),
+                static_cast<std::uint32_t>(0xC4A7u + layer * 131 + tokens));
+    }
+    BARYTE_CHECK(!shapes.empty(), "--counts file is empty");
+    return shapes;
+  }
 
   const bool want_real = (opts.suite_filter == "all" || opts.suite_filter == "real");
   const bool want_zipf = (opts.suite_filter == "all" || opts.suite_filter == "zipf");
@@ -1160,6 +1207,9 @@ void print_usage() {
             << "  --out <path>              Write JSON output to file instead of stdout\n"
             << "  --model olmoe|qwen3|all   Model filter (default: all)\n"
             << "  --suite real|zipf|all     Suite filter (default: all)\n"
+            << "  --suite chunks --counts <csv>\n"
+            << "                            Four-stage op vs Phase 2 on the expert counts of real prefill\n"
+            << "                            chunks, from baryte_bench_chunked_prefill (one --model only)\n"
             << "  --warmup <int>            Warmup iterations per point (default: 8)\n"
             << "  --iters <int>             Measured L2-flushed samples per point (default: 31)\n"
             << "  --smoke                   Tiny fast subset (warmup=2, iters=5)\n"
@@ -1190,8 +1240,10 @@ CliOptions parse_cli(int argc, char** argv) {
     } else if (arg == "--suite") {
       opts.suite_filter = need_value("--suite");
       BARYTE_CHECK(opts.suite_filter == "real" || opts.suite_filter == "zipf" ||
-                       opts.suite_filter == "all",
-                   "--suite must be one of: real, zipf, all");
+                       opts.suite_filter == "all" || opts.suite_filter == "chunks",
+                   "--suite must be one of: real, zipf, all, chunks");
+    } else if (arg == "--counts") {
+      opts.counts_path = need_value("--counts");
     } else if (arg == "--warmup") {
       opts.warmup_iters = std::stoi(need_value("--warmup"));
       opts.warmup_overridden = true;
@@ -1213,6 +1265,11 @@ CliOptions parse_cli(int argc, char** argv) {
       throw std::runtime_error("Unknown CLI option: " + arg);
     }
   }
+  BARYTE_CHECK((opts.suite_filter == "chunks") == !opts.counts_path.empty(),
+               "--suite chunks and --counts go together");
+  BARYTE_CHECK(opts.suite_filter != "chunks" ||
+                   (opts.model_filter != "all" && !opts.profile && !opts.smoke),
+               "--suite chunks needs one --model and neither --profile nor --smoke");
   if (opts.profile) {
     if (!opts.warmup_overridden) {
       opts.warmup_iters = 0;
@@ -1268,8 +1325,11 @@ void run_model_sweep(const ModelSpec& model, std::uint32_t model_order, const Cl
     max_m_pad = (std::max)(max_m_pad, sp.stats.tallest_bucket);
   }
 
+  const bool chunks = opts.suite_filter == "chunks";
   const std::vector<Method> methods =
-      opts.profile
+      chunks ? std::vector<Method>{Method::kBaryteAtomic, Method::kBaryteDet,
+                                   Method::kPhase2NaiveW4A16}
+      : opts.profile
           ? std::vector<Method>{Method::kBaryteAtomic, Method::kBaryteDet}
           : std::vector<Method>{Method::kBaryteAtomic,     Method::kBaryteDet,
                                 Method::kBaryteGraphAtomic, Method::kBaryteGraphDet,
@@ -1277,8 +1337,9 @@ void run_model_sweep(const ModelSpec& model, std::uint32_t model_order, const Cl
                                 Method::kPaddedBatchedFp16};
 
   const bool alloc_baselines = !opts.profile;
+  const bool alloc_padded = alloc_baselines && !chunks;
   ModelContext ctx(model, max_batch, max_m_pad, spec.multiprocessor_count, alloc_baselines,
-                   stream.get());
+                   alloc_padded, stream.get());
 
   // Pre-verify exact router routing (ids == target_ids) and align_plan live tile count,
   // and cache the deterministic reference output for every shape outside timing.

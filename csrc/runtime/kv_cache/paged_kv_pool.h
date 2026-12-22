@@ -87,6 +87,8 @@ class PagedKVPool {
   // Token IDs are optional, one per new token in batch order.
   [[nodiscard]] bool try_upload(std::span<const Row> batch, cudaStream_t stream,
                                 std::span<const std::int64_t> token_ids = {});
+  // Waits until the previous transfer is done, after which try_upload() cannot return false.
+  void wait_upload() const { uploaded_.synchronize(); }
   // Every layer of the uploaded step has been enqueued. TransformerModel calls
   // this, code that runs layers or kernels itself has to.
   void commit();
