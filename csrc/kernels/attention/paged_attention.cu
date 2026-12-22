@@ -322,7 +322,7 @@ __global__ void paged_kernel(Batch p, float* scratch, int splits) {
         tile.template update<false>(packed, Page, lane);
         continue;
       }
-      const auto* k = kv_detail::recent_page(c, row.seq, page) + kv * D;
+      const auto* k = kv_detail::recent_page(c, row.ring, page) + kv * D;
       fp = {k, k + kv_detail::plane_size(c), stride};
     }
     if (live >= Page) tile.template update<false>(fp, Page, lane);
@@ -403,6 +403,12 @@ struct Plan {
   std::size_t bytes;
 };
 
+constexpr std::size_t PartialBytes = D * sizeof(float) + sizeof(float2);
+
+// Stop partitioning when the query grid itself supplies enough warps.
+// Grouped warps have eight times the output traffic per partial.
+constexpr int split_target(bool grouped) { return grouped ? 640 : 1024; }
+
 template <class Batch>
 Plan plan(const Batch& p, Variant variant) {
   const int kv = p.cache.kv_heads;
@@ -418,13 +424,10 @@ Plan plan(const Batch& p, Variant variant) {
   int splits = 1;
   if (variant == Variant::kAuto || variant == Variant::kPerHeadSplit) {
     const int groups = p.tokens * (grouped ? kv : p.q_heads);
-    // Stop partitioning when the query grid itself supplies enough warps.
-    // Grouped warps have eight times the output traffic per partial.
-    const int target = grouped ? 640 : 1024;
-    splits = std::min({MaxSplits, (p.table_stride + 3) / 4, 1 + (target - 1) / groups});
+    splits = std::min({MaxSplits, (p.table_stride + 3) / 4,
+                       1 + (split_target(grouped) - 1) / groups});
   }
-  const auto bytes = splits == 1 ? 0 : std::size_t(p.tokens) * p.q_heads * splits *
-                                            (D * sizeof(float) + sizeof(float2));
+  const auto bytes = splits == 1 ? 0 : std::size_t(p.tokens) * p.q_heads * splits * PartialBytes;
   return {grouped, splits, bytes};
 }
 
@@ -446,6 +449,21 @@ void launch(const Batch& p, float* scratch, int splits, cudaStream_t stream) {
 }  // namespace
 
 std::size_t paged_attention_workspace_bytes(const Args& p) { return plan(p, p.variant).bytes; }
+
+std::size_t paged_attention_max_workspace_bytes(int max_tokens, int q_heads, int kv_heads,
+                                                int table_stride) {
+  if (max_tokens <= 0 || kv_heads <= 0 || (q_heads != kv_heads && q_heads != 8LL * kv_heads) ||
+      table_stride <= 0 || table_stride > INT_MAX / Page - MaxSplits)
+    throw std::invalid_argument("Invalid paged attention scratch bound");
+  const bool grouped = q_heads != kv_heads;
+  const int splits = std::min(MaxSplits, (table_stride + 3) / 4);
+  // Only batches of at most `most` tokens split, and tokens * splits never
+  // exceeds tokens + most.
+  const int most = (split_target(grouped) - 1) / (grouped ? kv_heads : q_heads);
+  const int tokens = std::min(max_tokens, most);
+  if (splits == 1 || tokens == 0) return 0;
+  return std::size_t(std::min(tokens * splits, tokens + most)) * q_heads * PartialBytes;
+}
 
 void launch_paged_attention_f16(const Args& p, void* workspace, std::size_t bytes, cudaStream_t stream) {
   const Plan cfg = plan(p, p.variant);

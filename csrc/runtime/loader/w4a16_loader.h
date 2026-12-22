@@ -100,11 +100,16 @@ void validate_w4a16_registry_metadata(const SafetensorsRegistry& registry,
  *
  * Synchronizes `stream` before returning so mmap'd host storage in `registry` may be released
  * immediately afterward.
+ *
+ * With `fuse_gate_up`, separately stored W4A16 expert gate and up weights are woven into
+ * `moe.gate_up_proj` during upload, without requantizing and without touching the checkpoint. FP16
+ * experts stay separate.
  */
 [[nodiscard]] W4A16LayerWeights load_w4a16_layer_weights(const ModelConfig& config,
                                                          const W4A16QuantConfig& quant_cfg,
                                                          int layer_idx,
                                                          const SafetensorsRegistry& registry,
-                                                         cudaStream_t stream = nullptr);
+                                                         cudaStream_t stream = nullptr,
+                                                         bool fuse_gate_up = false);
 
 }  // namespace baryte

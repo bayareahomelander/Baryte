@@ -16,10 +16,14 @@ constexpr int Rows = PagedKVLayerF16::kBlockSize;
 struct Row {
   const int* table = nullptr;
   int visible = 0;
-  int seq = 0;
+  int ring = 0;
   int begin = 0;
   int end = 0;
 };
+
+__host__ __device__ inline int ring_count(const QuantizedBatch& p) {
+  return p.cache.rings ? p.cache.rings : p.sequences;
+}
 
 // Resolve packed suffixes on device, including empty rows under graph replay.
 template <class Batch>
@@ -41,24 +45,27 @@ __device__ __forceinline__ Row row_for(const Batch& p, int token) {
   }
   const int n = p.seq_lens[seq], chunk = end - begin;
   if (n < chunk || n > p.table_stride * Rows) return {};
+  int ring = seq;
   if constexpr (std::is_base_of_v<QuantizedBatch, Batch>) {
     // Retain every page needed by the earliest query, plus the entire
     // append. In particular, never wrap onto a page still being sealed.
     if (p.cache.ring_pages) {
       const int first = max(0, n - chunk - p.cache.window) / Rows;
       if ((n - 1) / Rows - first >= p.cache.ring_pages) return {};
+      if (p.ring_rows) ring = p.ring_rows[seq];
+      if (unsigned(ring) >= unsigned(ring_count(p))) return {};
     }
   }
   return {p.block_tables + std::size_t(seq) * p.table_stride, n - (end - token - 1),
-          seq, begin, end};
+          ring, begin, end};
 }
 
 __device__ __forceinline__ std::size_t plane_size(QuantizedKV c) {
   return std::size_t(c.ring_pages) * Rows * c.kv_heads * Width;
 }
 
-__device__ __forceinline__ __half* recent_page(QuantizedKV c, int seq, int page) {
-  return c.recent + 2 * plane_size(c) * seq +
+__device__ __forceinline__ __half* recent_page(QuantizedKV c, int ring, int page) {
+  return c.recent + 2 * plane_size(c) * ring +
          std::size_t(page % c.ring_pages) * Rows * c.kv_heads * Width;
 }
 
@@ -84,8 +91,9 @@ inline void validate(const QuantizedBatch& p) {
       c.blocks <= 0 || c.blocks - 1 > INT_MAX / Rows || !kv_record_bytes(c.format) ||
       c.window < 0 || c.window % Rows || c.ring_pages < 0 ||
       (c.ring_pages == 0 ? c.window != 0 || c.format == KVFormat::kKivi :
-       c.ring_pages <= c.window / Rows ||
-       std::size_t(c.ring_pages) > SIZE_MAX / p.sequences / (4 * Rows * Width) / c.kv_heads))
+       c.ring_pages <= c.window / Rows || c.rings < 0 || (p.ring_rows && !c.rings) ||
+       (!p.ring_rows && ring_count(p) < p.sequences) ||
+       std::size_t(c.ring_pages) > SIZE_MAX / ring_count(p) / (4 * Rows * Width) / c.kv_heads))
     throw std::invalid_argument("Invalid quantized KV dimensions, format or residual window");
 }
 
@@ -95,9 +103,10 @@ inline void validate_buffers(const QuantizedBatch& p, Span dst, Span tmp,
                              std::initializer_list<Span> inputs, bool scatter) {
   const auto c = p.cache;
   const Span packed{c.records, std::size_t(c.blocks) * c.kv_heads * kv_record_bytes(c.format)};
-  const Span ring{c.recent, std::size_t(p.sequences) * 4 * c.ring_pages * Rows * c.kv_heads * Width};
+  const Span ring{c.recent, std::size_t(ring_count(p)) * 4 * c.ring_pages * Rows * c.kv_heads * Width};
   if (!aligned(c.records, 16) || (ring.bytes && !aligned(c.recent, 16)) ||
       !aligned(p.block_tables, 4) || !aligned(p.seq_lens, 4) || !is_aligned(p.cu_seqlens_q, 4) ||
+      !is_aligned(p.ring_rows, 4) ||
       !aligned(dst.ptr, 16) || (tmp.bytes && !aligned(tmp.ptr, 16)) ||
       packed.overlaps(ring) || dst.overlaps(tmp) || dst.overlaps(packed) || dst.overlaps(ring) ||
       tmp.overlaps(packed) || tmp.overlaps(ring))
@@ -105,7 +114,8 @@ inline void validate_buffers(const QuantizedBatch& p, Span dst, Span tmp,
   const auto rows = std::size_t(p.sequences) * sizeof(int);
   auto check_output = [&](Span s) {
     if (s.overlaps({p.block_tables, rows * p.table_stride}) || s.overlaps({p.seq_lens, rows}) ||
-        (p.cu_seqlens_q && s.overlaps({p.cu_seqlens_q, rows + sizeof(int)})))
+        (p.cu_seqlens_q && s.overlaps({p.cu_seqlens_q, rows + sizeof(int)})) ||
+        (p.ring_rows && s.overlaps({p.ring_rows, rows})))
       throw std::invalid_argument("Quantized KV buffer aliases batch metadata");
     for (auto input : inputs)
       if (s.overlaps(input)) throw std::invalid_argument("Overlapping quantized KV input");

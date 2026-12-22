@@ -8,10 +8,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "core/cuda_memory.h"
 #include "runtime/kv_cache/contiguous_kv_cache.h"
+#include "runtime/kv_cache/paged_kv_pool.h"
 #include "runtime/loader/model_config.h"
 #include "runtime/loader/safetensors.h"
 #include "runtime/loader/w4a16_loader.h"
@@ -70,8 +72,15 @@ class TransformerModel {
 
   ~TransformerModel() noexcept = default;
 
+  /**
+   * @brief Loads an FP16 or W4A16 checkpoint directory.
+   *
+   * `fuse_gate_up` interleaves separately stored W4A16 expert gate and up weights during upload,
+   * which the four-stage MoE op of the paged path needs. The checkpoint is left as it is.
+   */
   [[nodiscard]] static TransformerModel load_from_dir(const std::filesystem::path& model_dir,
-                                                      cudaStream_t stream = nullptr);
+                                                      cudaStream_t stream = nullptr,
+                                                      bool fuse_gate_up = false);
 
   [[nodiscard]] static TransformerModel load_from_registry(const ModelConfig& config,
                                                            const SafetensorsRegistry& registry,
@@ -79,13 +88,16 @@ class TransformerModel {
 
   [[nodiscard]] static TransformerModel load_from_w4a16_registry(
       const ModelConfig& config, const W4A16QuantConfig& quant_cfg,
-      const SafetensorsRegistry& registry, cudaStream_t stream = nullptr);
+      const SafetensorsRegistry& registry, cudaStream_t stream = nullptr,
+      bool fuse_gate_up = false);
 
   [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
   [[nodiscard]] int num_layers() const noexcept { return static_cast<int>(layers_.size()); }
   [[nodiscard]] const TransformerLayer& layer(int idx) const;
   [[nodiscard]] bool tied_word_embeddings() const noexcept { return config_.tie_word_embeddings; }
   [[nodiscard]] bool is_w4a16() const noexcept;
+  // False if a paged forward would read MoE routing back to the host in any layer.
+  [[nodiscard]] bool uses_fused_moe() const noexcept;
   [[nodiscard]] const std::optional<W4A16QuantConfig>& quant_config() const noexcept {
     return quant_config_;
   }
@@ -120,9 +132,17 @@ class TransformerModel {
   }
 
   /**
-   * @brief Primary Phase 1–5 forward interface using `ForwardBatch` and `AttentionContext`.
+   * @brief Reserves scratch and logits for every batch `pool` can upload, so that no paged
+   *        `forward_logits` call allocates. Call it once per pool, before the first forward.
+   */
+  void reserve_paged(const PagedKVPool& pool, TransformerModelWorkspace& workspace,
+                     bool last_token_only = true) const;
+
+  /**
+   * @brief Primary forward interface using `ForwardBatch` and `AttentionContext`.
    *
-   * Automatically injects `rope_cache_.view()` when `attn_ctx.rope_tables.empty()`.
+   * Returns one logit row per sequence in batch order, or one per token when `last_token_only` is
+   * false. Automatically injects `rope_cache_.view()` when `attn_ctx.rope_tables.empty()`.
    */
   __half* forward_logits(const ForwardBatch& batch, AttentionContext& attn_ctx,
                          cublasHandle_t cublas_handle, TransformerModelWorkspace& workspace,
@@ -152,7 +172,22 @@ class TransformerModel {
                            cudaStream_t stream = nullptr,
                            ModelTelemetry* telemetry = nullptr) const;
 
+  /**
+   * @brief Host convenience wrapper for paged KV: grows each row's sequence, uploads the batch with
+   *        `token_ids` packed in row order, runs it and waits for the FP16 logits.
+   *
+   * Throws if the pool runs out of blocks or rejects the batch, which can leave rows grown. Preempt
+   * them before using them again.
+   */
+  void forward_host_rows(std::span<const PagedKVPool::Row> rows,
+                         std::span<const std::int64_t> token_ids, PagedKVPool& pool,
+                         cublasHandle_t cublas_handle, TransformerModelWorkspace& workspace,
+                         std::vector<__half>& logits_host_out, bool last_token_only = true,
+                         cudaStream_t stream = nullptr, ModelTelemetry* telemetry = nullptr) const;
+
  private:
+  void check_host_token_ids(std::span<const std::int64_t> token_ids) const;
+
   ModelConfig config_{};
   DeviceBuffer embed_tokens_weight_;  // [vocab_size, hidden_size] FP16
   std::vector<TransformerLayer> layers_;

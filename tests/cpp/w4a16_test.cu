@@ -369,6 +369,56 @@ TEST(W4A16LayoutTest, ExhaustivePtxDequantAllQAndZeroPointPairs) {
   }
 }
 
+TEST(W4A16LayoutTest, WeavingPackedGateUpEqualsPackingInterleavedRows) {
+  std::mt19937 rng(910u);
+  std::uniform_int_distribution<int> u4(0, 15), bits(0, 0x7bff);
+  for (const std::int64_t rows : {8, 24, 64, 136, 256}) {
+    for (const std::int64_t cols : {128, 384}) {
+      for (const bool asym : {false, true}) {
+        const std::int64_t groups = cols / kW4A16GroupSize;
+        std::vector<std::uint8_t> q[3], z[3];
+        std::vector<__half> s[3];
+        for (int m : {0, 1}) {
+          for (std::int64_t i = 0; i < rows * cols; ++i)
+            q[m].push_back(static_cast<std::uint8_t>(u4(rng)));
+          for (std::int64_t i = 0; i < rows * groups; ++i) {
+            s[m].push_back(__half_raw{static_cast<unsigned short>(bits(rng))});
+            z[m].push_back(static_cast<std::uint8_t>(asym ? u4(rng) : 8));
+          }
+        }
+        q[2].resize(2 * q[0].size());
+        s[2].resize(2 * s[0].size());
+        z[2].resize(2 * z[0].size());
+        interleave_gate_up_rows_cpu(q[0].data(), q[1].data(), q[2].data(), rows, cols);
+        interleave_gate_up_rows_cpu(s[0].data(), s[1].data(), s[2].data(), rows, groups);
+        interleave_gate_up_rows_cpu(z[0].data(), z[1].data(), z[2].data(), rows, groups);
+
+        std::vector<std::uint32_t> words[4], zeros[4];
+        std::vector<__half> scales[4];
+        for (int m = 0; m < 4; ++m) {
+          const auto shape = compute_w4a16_packed_shape(m < 2 ? rows : 2 * rows, cols, kW4A16GroupSize);
+          // The weave must overwrite every word, padding included.
+          words[m].assign(static_cast<std::size_t>(shape.qweight_words), 0xdeadbeefu);
+          scales[m].assign(static_cast<std::size_t>(shape.scales_elems), __half_raw{0x7e01});
+          zeros[m].assign(static_cast<std::size_t>(shape.zeros_words), 0xdeadbeefu);
+          if (m < 3)
+            pack_w4a16_cpu(q[m].data(), s[m].data(), asym ? z[m].data() : nullptr,
+                           m < 2 ? rows : 2 * rows, cols, kW4A16GroupSize, asym, words[m].data(),
+                           scales[m].data(), asym ? zeros[m].data() : nullptr);
+        }
+        interleave_packed_gate_up_cpu(
+            {words[0].data(), scales[0].data(), asym ? zeros[0].data() : nullptr},
+            {words[1].data(), scales[1].data(), asym ? zeros[1].data() : nullptr}, rows, cols,
+            {words[3].data(), scales[3].data(), asym ? zeros[3].data() : nullptr});
+        EXPECT_EQ(words[3], words[2]) << rows << "x" << cols << " asym=" << asym;
+        EXPECT_EQ(zeros[3], zeros[2]) << rows << "x" << cols << " asym=" << asym;
+        EXPECT_EQ(std::memcmp(scales[3].data(), scales[2].data(), scales[2].size() * sizeof(__half)), 0)
+            << rows << "x" << cols << " asym=" << asym;
+      }
+    }
+  }
+}
+
 TEST(W4A16LayoutTest, InterleavedGateUpRoundTripAndSameWordPairing) {
   constexpr std::int64_t kInter = 128;
   constexpr std::int64_t kHidden = 256;

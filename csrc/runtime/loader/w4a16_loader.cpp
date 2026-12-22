@@ -162,6 +162,86 @@ DeviceBuffer load_f16_tensor_checked(const SafetensorsRegistry& registry, const 
   return buf;
 }
 
+struct PackedExpertTensors {
+  const HostTensorView* qweight{nullptr};
+  const HostTensorView* scales{nullptr};
+  const HostTensorView* zeros{nullptr};  // null for W4A16_SYM
+};
+
+PackedExpertTensors require_packed_experts(const SafetensorsRegistry& registry,
+                                           const W4A16QuantConfig& quant_cfg,
+                                           const std::string& module_prefix, int num_experts,
+                                           std::int64_t out_features, std::int64_t in_features) {
+  const kernels::W4A16PackedShape shape =
+      kernels::compute_w4a16_packed_shape(out_features, in_features, quant_cfg.group_size);
+  const std::int64_t e_i64 = static_cast<std::int64_t>(num_experts);
+  const std::string qzeros_name = module_prefix + ".qzeros";
+
+  PackedExpertTensors out{};
+  out.qweight = &require_typed_tensor(
+      registry, module_prefix + ".qweight", DType::I32,
+      {e_i64, shape.num_n_tiles, shape.num_k_tiles, kernels::kW4A16WordsPerTile});
+  out.scales = &require_typed_tensor(
+      registry, module_prefix + ".scales", DType::F16,
+      {e_i64, shape.num_n_tiles, shape.num_groups, kernels::kW4A16ScalesPerTile});
+  if (quant_cfg.weight_format == WeightFormat::W4A16_ASYM) {
+    out.zeros = &require_typed_tensor(
+        registry, qzeros_name, DType::I32,
+        {e_i64, shape.num_n_tiles, shape.num_groups, kernels::kW4A16ZeroWordsPerTile});
+  } else {
+    BARYTE_CHECK(!registry.has_tensor(qzeros_name),
+                 "Symmetric W4A16 stacked expert module '" + module_prefix +
+                     "' must not contain unexpected .qzeros tensor");
+  }
+  return out;
+}
+
+// Reads separate gate and up experts and uploads one interleaved gate_up stack.
+StackedExpertWeights load_fused_gate_up_experts(const SafetensorsRegistry& registry,
+                                                const W4A16QuantConfig& quant_cfg,
+                                                const std::string& gate_prefix,
+                                                const std::string& up_prefix, int num_experts,
+                                                std::int64_t intermediate_size,
+                                                std::int64_t in_features, cudaStream_t stream) {
+  const PackedExpertTensors gate = require_packed_experts(
+      registry, quant_cfg, gate_prefix, num_experts, intermediate_size, in_features);
+  const PackedExpertTensors up = require_packed_experts(registry, quant_cfg, up_prefix, num_experts,
+                                                        intermediate_size, in_features);
+  const auto src = kernels::compute_w4a16_packed_shape(intermediate_size, in_features);
+  const auto dst = kernels::compute_w4a16_packed_shape(2 * intermediate_size, in_features);
+  const auto experts = static_cast<std::size_t>(num_experts);
+  std::vector<std::uint32_t> qweight(experts * static_cast<std::size_t>(dst.qweight_words));
+  std::vector<__half> scales(experts * static_cast<std::size_t>(dst.scales_elems));
+  std::vector<std::uint32_t> zeros(
+      gate.zeros != nullptr ? experts * static_cast<std::size_t>(dst.zeros_words) : 0u);
+
+  const auto expert = [&](const PackedExpertTensors& t, std::int64_t e) {
+    kernels::W4A16HostView<const std::uint32_t, const __half> v{};
+    v.qweight = reinterpret_cast<const std::uint32_t*>(t.qweight->data) + e * src.qweight_words;
+    v.scales = reinterpret_cast<const __half*>(t.scales->data) + e * src.scales_elems;
+    if (t.zeros != nullptr) {
+      v.zeros = reinterpret_cast<const std::uint32_t*>(t.zeros->data) + e * src.zeros_words;
+    }
+    return v;
+  };
+  for (std::int64_t e = 0; e < num_experts; ++e) {
+    kernels::interleave_packed_gate_up_cpu(
+        expert(gate, e), expert(up, e), intermediate_size, in_features,
+        {qweight.data() + e * dst.qweight_words, scales.data() + e * dst.scales_elems,
+         zeros.empty() ? nullptr : zeros.data() + e * dst.zeros_words});
+  }
+
+  const auto upload = [stream](const auto& host) {
+    DeviceBuffer buf(host.size() * sizeof(host[0]));
+    buf.copy_from_host_async(host.data(), buf.size_bytes(), stream);  // staged before it returns
+    return buf;
+  };
+  return StackedExpertWeights::make_w4a16(quant_cfg.weight_format, upload(qweight), upload(scales),
+                                          zeros.empty() ? DeviceBuffer{} : upload(zeros),
+                                          num_experts, 2 * intermediate_size, in_features,
+                                          quant_cfg.group_size);
+}
+
 }  // namespace
 
 bool W4A16QuantConfig::is_module_fp16(std::string_view module_name) const noexcept {
@@ -424,30 +504,13 @@ StackedExpertWeights load_w4a16_stacked_experts(const SafetensorsRegistry& regis
     return out;
   }
 
-  const kernels::W4A16PackedShape shape =
-      kernels::compute_w4a16_packed_shape(out_features, in_features, quant_cfg.group_size);
-  const std::int64_t e_i64 = static_cast<std::int64_t>(num_experts);
-
-  const HostTensorView& qw_tv = require_typed_tensor(
-      registry, qweight_name, DType::I32,
-      {e_i64, shape.num_n_tiles, shape.num_k_tiles, kernels::kW4A16WordsPerTile});
-  const HostTensorView& sc_tv = require_typed_tensor(
-      registry, scales_name, DType::F16,
-      {e_i64, shape.num_n_tiles, shape.num_groups, kernels::kW4A16ScalesPerTile});
-
-  DeviceBuffer qweight_buf = upload_raw_tensor(qw_tv, 16u, stream);
-  DeviceBuffer scales_buf = upload_raw_tensor(sc_tv, 16u, stream);
+  const PackedExpertTensors packed = require_packed_experts(registry, quant_cfg, module_prefix,
+                                                            num_experts, out_features, in_features);
+  DeviceBuffer qweight_buf = upload_raw_tensor(*packed.qweight, 16u, stream);
+  DeviceBuffer scales_buf = upload_raw_tensor(*packed.scales, 16u, stream);
   DeviceBuffer zeros_buf;
-
-  if (quant_cfg.weight_format == WeightFormat::W4A16_ASYM) {
-    const HostTensorView& qz_tv = require_typed_tensor(
-        registry, qzeros_name, DType::I32,
-        {e_i64, shape.num_n_tiles, shape.num_groups, kernels::kW4A16ZeroWordsPerTile});
-    zeros_buf = upload_raw_tensor(qz_tv, 16u, stream);
-  } else {
-    BARYTE_CHECK(!registry.has_tensor(qzeros_name),
-                 "Symmetric W4A16 stacked expert module '" + module_prefix +
-                     "' must not contain unexpected .qzeros tensor");
+  if (packed.zeros != nullptr) {
+    zeros_buf = upload_raw_tensor(*packed.zeros, 16u, stream);
   }
 
   return StackedExpertWeights::make_w4a16(quant_cfg.weight_format, std::move(qweight_buf),
@@ -458,7 +521,7 @@ StackedExpertWeights load_w4a16_stacked_experts(const SafetensorsRegistry& regis
 W4A16LayerWeights load_w4a16_layer_weights(const ModelConfig& config,
                                            const W4A16QuantConfig& quant_cfg, int layer_idx,
                                            const SafetensorsRegistry& registry,
-                                           cudaStream_t stream) {
+                                           cudaStream_t stream, bool fuse_gate_up) {
   BARYTE_CHECK(config.num_hidden_layers > 0, "ModelConfig num_hidden_layers must be positive");
   BARYTE_CHECK(layer_idx >= 0 && layer_idx < config.num_hidden_layers,
                "load_w4a16_layer_weights layer_idx out of range");
@@ -523,10 +586,21 @@ W4A16LayerWeights load_w4a16_layer_weights(const ModelConfig& config,
       BARYTE_CHECK(!registry.has_tensor(gate_up_prefix + ".qweight") &&
                        !registry.has_tensor(gate_up_prefix + ".weight"),
                    "Non-interleaved W4A16 checkpoint must not carry stray gate_up_proj tensors");
-      out.moe.gate_proj = load_w4a16_stacked_experts(
-          registry, quant_cfg, gate_prefix, config.num_experts, i_moe, h, stream);
-      out.moe.up_proj = load_w4a16_stacked_experts(
-          registry, quant_cfg, up_prefix, config.num_experts, i_moe, h, stream);
+      if (fuse_gate_up && i_moe % kernels::kW4A16GateUpInterleaveBlock == 0 &&
+          registry.has_tensor(gate_prefix + ".qweight") &&
+          registry.has_tensor(up_prefix + ".qweight")) {
+        BARYTE_CHECK(!registry.has_tensor(gate_prefix + ".weight") &&
+                         !registry.has_tensor(up_prefix + ".weight"),
+                     "Ambiguous stacked expert module: contains both .qweight and .weight");
+        out.moe.gate_up_interleaved = true;
+        out.moe.gate_up_proj = load_fused_gate_up_experts(
+            registry, quant_cfg, gate_prefix, up_prefix, config.num_experts, i_moe, h, stream);
+      } else {
+        out.moe.gate_proj = load_w4a16_stacked_experts(
+            registry, quant_cfg, gate_prefix, config.num_experts, i_moe, h, stream);
+        out.moe.up_proj = load_w4a16_stacked_experts(
+            registry, quant_cfg, up_prefix, config.num_experts, i_moe, h, stream);
+      }
     }
     out.moe.down_proj = load_w4a16_stacked_experts(
         registry, quant_cfg, prefix + "mlp.experts.down_proj", config.num_experts, h, i_moe,

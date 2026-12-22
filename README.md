@@ -21,12 +21,17 @@ kernels and the checkpoint format may change.
 - **A fused four-stage W4A16 MoE pipeline**: router top-k softmax, token alignment
   into GPU-resident tile queues, grouped gate/up projection with SwiGLU, and grouped
   down projection with atomic or deterministic scatter-reduce.
+- **A paged KV cache** in FP16, INT8, INT4 or KIVI-style INT4 with an FP16 window of
+  recent tokens. Prefill chunks and decodes of different sequences share one batch,
+  and with W4A16 experts a decode step never waits for the host.
 - **Offline quantization tools** that write Baryte's `baryte_w4a16_v1` format:
   a streaming round-to-nearest and local AWQ quantizer, and a repacker for existing
   AWQ and GPTQ checkpoints.
 
-Not yet: the runtime's MoE block still uses the reference expert path. The fused
-pipeline above is currently available as a PyTorch op and through the benchmarks.
+Not yet: there is no request scheduler. The runtime runs batches of unequal
+sequences, but `baryte_generate` serves one prompt at a time. Generation defaults to
+the slower reference path; `--kv` selects the paged one. The fused pipeline needs W4A16
+experts and 64 or 128 of them, and other models use the reference MoE block.
 
 ### Design
 

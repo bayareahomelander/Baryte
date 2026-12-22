@@ -41,6 +41,10 @@ struct TransformerLayerWorkspace {
   void ensure_capacity(const ModelConfig& config, std::int64_t max_tokens,
                        bool enable_w4a16_scratch = false);
 
+  // Scratch of the reference MoE and dense MLP paths above their input buffer.
+  static void plan_mlp_scratch(ArenaPlan& plan, const ModelConfig& config, std::int64_t max_tokens,
+                               bool moe, bool dense, bool enable_w4a16_scratch);
+
   [[nodiscard]] std::size_t workspace_bytes() const noexcept {
     return arena.capacity_bytes() + moe_workspace.device_bytes() + telemetry_scratch.size_bytes();
   }
@@ -71,7 +75,8 @@ class TransformerLayer {
 
   [[nodiscard]] static TransformerLayer load_from_w4a16_registry(
       const ModelConfig& config, const W4A16QuantConfig& quant_cfg, int layer_idx,
-      const SafetensorsRegistry& registry, cudaStream_t stream = nullptr);
+      const SafetensorsRegistry& registry, cudaStream_t stream = nullptr,
+      bool fuse_gate_up = false);
 
   [[nodiscard]] int layer_idx() const noexcept { return layer_idx_; }
   [[nodiscard]] bool is_moe() const noexcept { return is_moe_; }
@@ -86,7 +91,29 @@ class TransformerLayer {
   }
 
   /**
-   * @brief Primary Phase 1–5 forward interface using `ForwardBatch` and `AttentionContext`.
+   * @brief True when paged batches run this layer through the four-stage W4A16 MoE op.
+   *
+   * It needs interleaved gate/up experts, 64 or 128 of them, top-8 routing and an FP16 router.
+   * Any other MoE layer falls back to the reference path, which reads routing back to the host.
+   */
+  [[nodiscard]] bool uses_fused_moe() const noexcept;
+
+  /**
+   * @brief Plans arena scratch for any paged batch of at most `max_tokens` over `table_stride` pages.
+   */
+  void plan_paged_scratch(ArenaPlan& plan, std::int64_t max_tokens, int table_stride) const;
+
+  /**
+   * @brief Reserves standalone paged scratch for `pool`. `TransformerModel::reserve_paged` covers
+   *        whole models.
+   */
+  void reserve_paged(const PagedKVPool& pool, TransformerLayerWorkspace& workspace) const;
+
+  /**
+   * @brief Primary forward interface using `ForwardBatch` and `AttentionContext`.
+   *
+   * Uniform batches over contiguous FP16 KV run the reference kernels. Ragged batches over paged KV
+   * run the fused ones, and need scratch reserved beforehand so that no step allocates.
    */
   void forward(const __half* hidden_in, __half* hidden_out, const ForwardBatch& batch,
                AttentionContext& attn_ctx, cublasHandle_t cublas_handle,
@@ -102,6 +129,16 @@ class TransformerLayer {
                cudaStream_t stream = nullptr, LayerTelemetry* telemetry = nullptr) const;
 
  private:
+  void forward_paged(const __half* hidden_in, __half* hidden_out, const ForwardBatch& batch,
+                     AttentionContext& attn_ctx, cublasHandle_t cublas_handle,
+                     TransformerLayerWorkspace& workspace, cudaStream_t stream,
+                     LayerTelemetry* telemetry) const;
+
+  // Reference MoE or dense MLP, overwriting its normalized input with the output.
+  void reference_mlp(__half* norm_ptr, std::int64_t total_tokens, cublasHandle_t cublas_handle,
+                     TransformerLayerWorkspace& workspace, cudaStream_t stream,
+                     LayerTelemetry* telemetry) const;
+
   ModelConfig config_{};
   int layer_idx_{0};
   bool is_moe_{false};

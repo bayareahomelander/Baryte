@@ -182,6 +182,9 @@ if(BARYTE_BUILD_TOOLS)
     PRIVATE
       baryte_runtime_model
   )
+
+  add_executable(baryte_verify_paged csrc/tools/verify_paged_main.cu)
+  target_link_libraries(baryte_verify_paged PRIVATE baryte_runtime_model)
 endif()
 
 if(BARYTE_BUILD_PYTHON_OPS)
@@ -299,6 +302,9 @@ if(BARYTE_BUILD_BENCHMARKS)
 
   add_executable(baryte_bench_paged_attention benchmarks/micro/bench_paged_attention.cu)
   target_link_libraries(baryte_bench_paged_attention PRIVATE baryte_bench_core baryte_kernels)
+
+  add_executable(baryte_bench_paged_forward benchmarks/micro/bench_paged_forward.cu)
+  target_link_libraries(baryte_bench_paged_forward PRIVATE baryte_bench_core baryte_runtime_model)
 
   add_executable(baryte_bench_moe_router benchmarks/micro/bench_moe_router.cu)
   target_link_libraries(baryte_bench_moe_router PRIVATE baryte_bench_core baryte_kernels)
@@ -448,6 +454,10 @@ if(BARYTE_BUILD_TESTS)
       GTest::gtest_main
   )
   gtest_discover_tests(baryte_transformer_model_tests)
+
+  add_executable(baryte_paged_forward_tests tests/cpp/paged_forward_test.cu)
+  target_link_libraries(baryte_paged_forward_tests PRIVATE baryte_runtime_model GTest::gtest_main)
+  gtest_discover_tests(baryte_paged_forward_tests)
 
   if(BARYTE_BUILD_BENCHMARKS)
     add_executable(baryte_bench_tests

@@ -135,7 +135,7 @@ __global__ void quantized_scatter_kernel(QuantizedScatter p) {
   const bool kivi = cache.format == KVFormat::kKivi;
   if (kivi && t && token != row.begin) return;
   const int count = kivi ? min(Rows - t, row.end - token) : 1;
-  auto* recent = cache.ring_pages ? recent_page(cache, row.seq, page) : nullptr;
+  auto* recent = cache.ring_pages ? recent_page(cache, row.ring, page) : nullptr;
   for (int i = 0; i < count; ++i) {
     const auto pos = p.positions[token + i];
     // Poison the invalid Key. Returning here would leave a stale hole in

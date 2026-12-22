@@ -13,6 +13,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,6 +26,7 @@
 #include "core/cuda_stream.h"
 #include "kernels/linear/cublas_gemm.h"
 #include "runtime/kv_cache/contiguous_kv_cache.h"
+#include "runtime/kv_cache/paged_kv_pool.h"
 #include "runtime/loader/model_config.h"
 #include "runtime/model/sampler.h"
 #include "runtime/model/telemetry.h"
@@ -119,7 +123,7 @@ float parse_float_strict(const std::string& text, const char* flag_name) {
   return static_cast<float>(value);
 }
 
-std::vector<std::int64_t> parse_token_ids_csv(const std::string& csv) {
+std::vector<std::int64_t> parse_token_ids_csv(const std::string& csv, const std::string& flag) {
   std::vector<std::int64_t> ids;
   std::size_t start = 0;
   while (start <= csv.size()) {
@@ -128,17 +132,17 @@ std::vector<std::int64_t> parse_token_ids_csv(const std::string& csv) {
         (comma == std::string::npos) ? std::string_view(csv).substr(start)
                                      : std::string_view(csv).substr(start, comma - start);
     const std::string trimmed = trim_copy(part);
-    BARYTE_CHECK(!trimmed.empty(), "Empty token ID entry in --token-ids");
+    BARYTE_CHECK(!trimmed.empty(), "Empty token ID entry in " + flag);
     std::size_t idx = 0;
     const long long val = std::stoll(trimmed, &idx, 10);
-    BARYTE_CHECK(idx == trimmed.size(), "Malformed token ID in --token-ids: '" + trimmed + "'");
+    BARYTE_CHECK(idx == trimmed.size(), "Malformed token ID in " + flag + ": '" + trimmed + "'");
     ids.push_back(static_cast<std::int64_t>(val));
     if (comma == std::string::npos) {
       break;
     }
     start = comma + 1;
   }
-  BARYTE_CHECK(!ids.empty(), "--token-ids must contain at least one token ID");
+  BARYTE_CHECK(!ids.empty(), flag + " must contain at least one token ID");
   return ids;
 }
 
@@ -171,7 +175,16 @@ void print_usage(const char* argv0) {
             << " --model-dir <dir> --token-ids <id0,id1,...>\n"
                "       [--max-new-tokens <int>] [--temperature <float>] [--top-k <int>]\n"
                "       [--top-p <float>] [--seed <uint64>] [--ignore-eos]\n"
-               "       [--telemetry] [--dump-logits <path.safetensors>]\n";
+               "       [--telemetry] [--dump-logits <path.safetensors>]\n"
+               "       [--kv contiguous|fp16|int8|int4|kivi] [--kv-window <int>]\n"
+               "       [--prefill-chunk <int>] [--force-token-ids <id0,id1,...>]\n"
+               "\n"
+               "  --kv               KV cache: the contiguous FP16 reference (default) or a paged format\n"
+               "  --kv-window        FP16 recent-token window of a quantized format (kivi 128, others 0)\n"
+               "  --prefill-chunk    longest prefill chunk (default: the whole prompt)\n"
+               "  --force-token-ids  feed these tokens instead of the sampled ones, which are still\n"
+               "                     reported, so two runs can be compared on one prefix. EOS does\n"
+               "                     not end such a run\n";
 }
 
 }  // namespace
@@ -184,6 +197,10 @@ int main(int argc, char** argv) {
   bool ignore_eos = false;
   bool enable_telemetry = false;
   std::filesystem::path dump_logits_path;
+  std::string kv_name = "contiguous";
+  int kv_window = -1;
+  int prefill_chunk = 0;
+  std::vector<std::int64_t> forced_ids;
 
   try {
     for (int i = 1; i < argc; ++i) {
@@ -212,6 +229,16 @@ int main(int argc, char** argv) {
         enable_telemetry = true;
       } else if (arg == "--dump-logits" && i + 1 < argc) {
         dump_logits_path = argv[++i];
+      } else if (arg == "--kv" && i + 1 < argc) {
+        kv_name = argv[++i];
+      } else if (arg == "--kv-window" && i + 1 < argc) {
+        kv_window = parse_int_strict(argv[++i], "--kv-window");
+        BARYTE_CHECK(kv_window >= 0, "--kv-window must be >= 0");
+      } else if (arg == "--prefill-chunk" && i + 1 < argc) {
+        prefill_chunk = parse_int_strict(argv[++i], "--prefill-chunk");
+        BARYTE_CHECK(prefill_chunk > 0, "--prefill-chunk must be > 0");
+      } else if (arg == "--force-token-ids" && i + 1 < argc) {
+        forced_ids = parse_token_ids_csv(argv[++i], "--force-token-ids");
       } else {
         std::cerr << "Invalid or incomplete argument: " << arg << '\n';
         print_usage(argv[0]);
@@ -227,14 +254,24 @@ int main(int argc, char** argv) {
 
     BARYTE_CHECK(max_new_tokens >= 0, "--max-new-tokens must be >= 0");
     baryte::validate_sampling_params(sampling);
-    const std::vector<std::int64_t> prompt_ids = parse_token_ids_csv(token_ids_arg);
+    const std::vector<std::int64_t> prompt_ids = parse_token_ids_csv(token_ids_arg, "--token-ids");
+    const std::map<std::string, baryte::KVDType> kv_formats{{"fp16", baryte::KVDType::FP16},
+                                                            {"int8", baryte::KVDType::INT8},
+                                                            {"int4", baryte::KVDType::INT4},
+                                                            {"kivi", baryte::KVDType::INT4_KIVI}};
+    const bool paged = kv_name != "contiguous";
+    BARYTE_CHECK(!paged || kv_formats.count(kv_name), "Unknown --kv format: " + kv_name);
+    BARYTE_CHECK(kv_window < 0 || (paged && kv_name != "fp16"),
+                 "--kv-window needs a quantized --kv format");
+    BARYTE_CHECK(forced_ids.empty() || forced_ids.size() + 1 >= static_cast<std::size_t>(max_new_tokens),
+                 "--force-token-ids needs a token for every step but the last");
 
     baryte::CudaStream stream;
     baryte::kernels::CublasHandle cublas;
 
     const auto t_load_start = std::chrono::steady_clock::now();
     const baryte::TransformerModel model =
-        baryte::TransformerModel::load_from_dir(model_dir, stream.get());
+        baryte::TransformerModel::load_from_dir(model_dir, stream.get(), /*fuse_gate_up=*/paged);
     const auto t_load_end = std::chrono::steady_clock::now();
     const double load_ms =
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
@@ -247,9 +284,26 @@ int main(int argc, char** argv) {
                      ") exceeds max_position_embeddings (" +
                      std::to_string(config.max_position_embeddings) + ")");
 
-    baryte::ContiguousKVCache kv_cache =
-        baryte::ContiguousKVCache::from_model_config(config, total_max_len, /*batch_size=*/1);
+    const int chunk = prefill_chunk ? (std::min)(prefill_chunk, static_cast<int>(prompt_len))
+                                    : static_cast<int>(prompt_len);
+    baryte::ContiguousKVCache kv_cache;
+    std::optional<baryte::PagedKVCacheManager> manager;
+    std::optional<baryte::PagedKVPool> pool;
     baryte::TransformerModelWorkspace workspace;
+    if (paged) {
+      const baryte::KVDType dtype = kv_formats.at(kv_name);
+      if (kv_window < 0) {
+        kv_window = dtype == baryte::KVDType::INT4_KIVI ? 128 : 0;
+      }
+      const int max_len = static_cast<int>(total_max_len);
+      manager.emplace(baryte::PagedKVCacheManager::Config{(max_len + 15) / 16, 1, max_len});
+      pool.emplace(*manager, config.num_hidden_layers, config.num_key_value_heads, chunk,
+                   baryte::PagedKVFormat{dtype, kv_window, chunk});
+      BARYTE_CHECK(manager->allocate(0), "Cannot allocate the KV sequence");
+      model.reserve_paged(*pool, workspace);
+    } else {
+      kv_cache = baryte::ContiguousKVCache::from_model_config(config, total_max_len, /*batch_size=*/1);
+    }
     baryte::ModelTelemetry telemetry;
     baryte::ModelTelemetry* telemetry_ptr = nullptr;
     if (enable_telemetry) {
@@ -258,10 +312,23 @@ int main(int argc, char** argv) {
     }
 
     std::vector<__half> h_logits;
+    const auto forward = [&](std::span<const std::int64_t> ids) {
+      if (paged) {
+        const baryte::PagedKVPool::Row row{0, static_cast<int>(ids.size())};
+        model.forward_host_rows({&row, 1}, ids, *pool, cublas.get(), workspace, h_logits,
+                                /*last_token_only=*/true, stream.get(), telemetry_ptr);
+      } else {
+        model.forward_host_tokens(ids.data(), /*batch_size=*/1, static_cast<std::int64_t>(ids.size()),
+                                  kv_cache, cublas.get(), workspace, h_logits,
+                                  /*last_token_only=*/true, stream.get(), telemetry_ptr);
+      }
+    };
     const auto t_prefill_start = std::chrono::steady_clock::now();
-    model.forward_host_tokens(prompt_ids.data(), /*batch_size=*/1, prompt_len, kv_cache,
-                              cublas.get(), workspace, h_logits, /*last_token_only=*/true,
-                              stream.get(), telemetry_ptr);
+    for (std::span<const std::int64_t> rest(prompt_ids); !rest.empty();) {
+      const std::size_t n = (std::min)(rest.size(), static_cast<std::size_t>(chunk));
+      forward(rest.first(n));
+      rest = rest.subspan(n);
+    }
     const auto t_prefill_end = std::chrono::steady_clock::now();
     const double prefill_ms =
         std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
@@ -303,7 +370,7 @@ int main(int argc, char** argv) {
         steps.push_back(StepRecord{step, res.token_id, res.top2});
         generated_ids.push_back(static_cast<std::int64_t>(res.token_id));
 
-        if (!ignore_eos &&
+        if (!ignore_eos && forced_ids.empty() &&
             std::find(config.eos_token_ids.begin(), config.eos_token_ids.end(),
                       static_cast<int>(res.token_id)) != config.eos_token_ids.end()) {
           stop_reason = "eos";
@@ -311,10 +378,9 @@ int main(int argc, char** argv) {
         }
 
         if (step + 1 < max_new_tokens) {
-          const std::int64_t next_tok = static_cast<std::int64_t>(res.token_id);
-          model.forward_host_tokens(&next_tok, /*batch_size=*/1, /*seq_len=*/1, kv_cache,
-                                    cublas.get(), workspace, h_logits, /*last_token_only=*/true,
-                                    stream.get(), telemetry_ptr);
+          const std::int64_t next_tok = forced_ids.empty() ? static_cast<std::int64_t>(res.token_id)
+                                                           : forced_ids[static_cast<std::size_t>(step)];
+          forward({&next_tok, 1});
         }
       }
     }
@@ -359,7 +425,12 @@ int main(int argc, char** argv) {
     oss << "  \"tied_word_embeddings\": " << (model.tied_word_embeddings() ? "true" : "false")
         << ",\n";
     oss << "  \"weight_bytes\": " << model.weight_bytes() << ",\n";
-    oss << "  \"kv_cache_bytes\": " << kv_cache.total_bytes() << ",\n";
+    oss << "  \"kv_format\": \"" << kv_name << "\",\n";
+    oss << "  \"kv_window\": " << (std::max)(kv_window, 0) << ",\n";
+    oss << "  \"prefill_chunk\": " << chunk << ",\n";
+    oss << "  \"uses_fused_moe\": " << (paged && model.uses_fused_moe() ? "true" : "false") << ",\n";
+    oss << "  \"kv_cache_bytes\": "
+        << (paged ? pool->page_bytes() + pool->ring_bytes() : kv_cache.total_bytes()) << ",\n";
     oss << "  \"rope_cache_bytes\": " << model.rope_cache_bytes() << ",\n";
     oss << "  \"workspace_bytes\": " << workspace.workspace_bytes() << ",\n";
     oss << "  \"prompt_token_ids\": ";

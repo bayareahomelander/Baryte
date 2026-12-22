@@ -28,6 +28,11 @@ struct PagedAttentionF16 {
 // and may reuse it on the same stream without clearing it between replays.
 [[nodiscard]] std::size_t paged_attention_workspace_bytes(const PagedAttentionF16& args);
 
+// Constant-time bound for kAuto over every batch of 1 to max_tokens packed
+// tokens, FP16 or quantized. The exact size is not monotone in tokens.
+[[nodiscard]] std::size_t paged_attention_max_workspace_bytes(int max_tokens, int q_heads,
+                                                              int kv_heads, int table_stride);
+
 // Causal attention scaled by 1/sqrt(128). Query i in a row of length n sees
 // seq_lens[row] - n + i + 1 tokens. Offsets must be nondecreasing from 0 to
 // tokens. A bad visible page or invalid row length produces NaNs on device.

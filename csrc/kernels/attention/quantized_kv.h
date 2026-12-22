@@ -26,20 +26,22 @@ __host__ __device__ constexpr int kv_record_bytes(KVFormat f) {
 // detach any writable partial record. Complete physical records are immutable.
 struct QuantizedKV {
   std::uint8_t* records;  // [blocks, kv_heads, kv_record_bytes(format)]
-  __half* recent;         // [sequences, 2, ring_pages, 16, kv_heads, 128]
+  __half* recent;         // [rings, 2, ring_pages, 16, kv_heads, 128]
   int blocks;
   int kv_heads;
   KVFormat format;
   int window;      // minimum recent tokens, multiple of 16
   int ring_pages;  // zero disables the ring for per-token formats
+  int rings = 0;   // allocated rings, zero for one per batch row
 };
 
 // Same packed causal suffix contract as FP16 paged attention. Every query
 // sees its own window, rounded out to whole pages. Keep window/16 + 1
 // pages for decode and ceil((max_chunk - 1)/16) more for chunked prefill.
 // A zero-window Kivi still needs a ring to assemble the unfinished page.
-// Reorder rings with batch rows. All buffers are contiguous and disjoint,
-// cache and Q/O 16-byte aligned. No pointer ownership or host length reads.
+// Without ring_rows, reorder rings with batch rows. All buffers are contiguous
+// and disjoint, cache and Q/O 16-byte aligned. No pointer ownership or host
+// length reads.
 struct QuantizedBatch {
   QuantizedKV cache;
   const std::int32_t* block_tables;
@@ -49,6 +51,9 @@ struct QuantizedBatch {
   int q_heads;
   int sequences;
   int table_stride;
+  // Optional [sequences] ring index of each row, distinct and below rings. Rings
+  // then stay with their sequence while rows are reordered, added or dropped.
+  const std::int32_t* ring_rows = nullptr;
 };
 
 struct QuantizedScatter {
@@ -64,7 +69,7 @@ struct QuantizedScatter {
 };
 
 // Appends the packed suffix. Each writable page must have a unique owner.
-// Invalid row/page, insufficient ring space or invalid position poisons Q.
+// Invalid row/page/ring, insufficient ring space or invalid position poisons Q.
 // Discard an invalid append before reusing that row.
 void launch_quantized_scatter(const QuantizedScatter& args, cudaStream_t stream);
 

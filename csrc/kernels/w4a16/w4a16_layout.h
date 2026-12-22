@@ -253,6 +253,67 @@ inline void pack_w4a16_cpu(const std::uint8_t* q_nk, const __half* scales_ng,
 }
 
 /**
+ * @brief Host pointers to one packed matrix (`zeros == nullptr` for W4A16_SYM).
+ */
+template <typename Word, typename Scale>
+struct W4A16HostView {
+  Word* qweight{nullptr};
+  Scale* scales{nullptr};
+  Word* zeros{nullptr};
+};
+
+/**
+ * @brief Weaves packed `[I, K]` gate and up weights into the packed `[2 * I, K]` interleaved layout.
+ *
+ * Moves codes, scales and zero points without requantizing. The result is bit-identical to packing
+ * the row-interleaved matrix, padding included. Output block `2 * b` is gate rows
+ * `8 * b..8 * b + 7` and `2 * b + 1` is the same rows of up, so each output word joins one half of
+ * a gate word with the same half of the matching up word.
+ */
+inline void interleave_packed_gate_up_cpu(
+    const W4A16HostView<const std::uint32_t, const __half>& gate,
+    const W4A16HostView<const std::uint32_t, const __half>& up, std::int64_t intermediate_size,
+    std::int64_t in_features, const W4A16HostView<std::uint32_t, __half>& out) {
+  BARYTE_CHECK(intermediate_size > 0 && intermediate_size % kW4A16GateUpInterleaveBlock == 0,
+               "interleave_packed_gate_up_cpu requires intermediate_size divisible by 8");
+  BARYTE_CHECK(gate.qweight && gate.scales && up.qweight && up.scales && out.qweight && out.scales,
+               "interleave_packed_gate_up_cpu requires non-null weights and scales");
+  BARYTE_CHECK(!gate.zeros == !up.zeros && !gate.zeros == !out.zeros,
+               "interleave_packed_gate_up_cpu requires matching zero-point presence");
+  const W4A16PackedShape d = compute_w4a16_packed_shape(2 * intermediate_size, in_features);
+  constexpr std::uint32_t kHalf = 0x00ff00ffu;  // the four nibbles of row n0
+
+  for (std::int64_t nt = 0; nt < d.num_n_tiles; ++nt) {
+    for (int sub_n = 0; sub_n < kW4A16SubTilesPerTile; ++sub_n) {
+      const std::int64_t block = nt * kW4A16SubTilesPerTile + sub_n;
+      const std::int64_t src_nt = block / 8;
+      const int j = static_cast<int>(block % 8);
+
+      const std::int64_t src_words = src_nt * d.num_k_tiles * kW4A16WordsPerTile + j / 2;
+      const std::int64_t dst_words = nt * d.num_k_tiles * kW4A16WordsPerTile + sub_n;
+      const int shift = 8 * (j % 2);
+      for (std::int64_t i = 0; i < d.num_k_tiles * kWarpSize; ++i) {
+        const std::int64_t w = i * kW4A16SubTilesPerTile;
+        out.qweight[dst_words + w] = ((gate.qweight[src_words + w] >> shift) & kHalf) |
+                                     (((up.qweight[src_words + w] >> shift) & kHalf) << 8);
+      }
+
+      for (std::int64_t i = 0; i < d.num_groups * 8; ++i) {
+        const std::int64_t src = src_nt * d.num_groups * 8 + i;
+        const std::int64_t dst = nt * d.num_groups * 8 + i;
+        out.scales[dst * 8 + 2 * sub_n] = gate.scales[src * 8 + j];
+        out.scales[dst * 8 + 2 * sub_n + 1] = up.scales[src * 8 + j];
+        if (out.zeros) {
+          const std::uint32_t pair = unpack_w4a16_nibble(gate.zeros[src], j) |
+                                     (unpack_w4a16_nibble(up.zeros[src], j) << 4);
+          out.zeros[dst] = (sub_n ? out.zeros[dst] : 0u) | (pair << (8 * sub_n));
+        }
+      }
+    }
+  }
+}
+
+/**
  * @brief Exact CPU reference unpacker and optional FP16 dequantizer for `baryte_w4a16_v1`.
  *
  * Any of `q_nk_out`, `scales_ng_out`, `zeros_ng_out`, or `dequant_f16_out` may be `nullptr`

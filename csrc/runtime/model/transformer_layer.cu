@@ -9,14 +9,19 @@
 
 #include "core/cuda_check.h"
 #include "core/tensor_view.h"
+#include "kernels/attention/paged_attention.h"
+#include "kernels/attention/quantized_kv.h"
 #include "kernels/attention/ref_attention.h"
 #include "kernels/common/cuda_utils.cuh"
+#include "kernels/elementwise/fused_norm.h"
 #include "kernels/elementwise/qk_norm.h"
 #include "kernels/elementwise/rmsnorm.h"
 #include "kernels/elementwise/rope.h"
 #include "kernels/elementwise/swiglu.h"
 #include "kernels/elementwise/vector_add.h"
 #include "kernels/linear/cublas_gemm.h"
+#include "kernels/moe/moe_forward.h"
+#include "kernels/moe/router_topk.h"
 #include "kernels/w4a16/w4a16_gemm.h"
 #include "runtime/loader/tensor_convert.h"
 
@@ -281,6 +286,32 @@ __global__ void fill_positions_kernel(std::int64_t* __restrict__ positions_out,
   }
 }
 
+// Same-batch results must repeat bit for bit, which the atomic reduction does not give.
+constexpr auto kMoeReduce = kernels::MoeDownReduceMode::kDeterministic;
+
+// The fused op keeps its routing on the device, so telemetry reruns the router and reads that back.
+void count_routed_experts(const MoeWeights& moe, const __half* x, std::int64_t tokens,
+                          std::int64_t hidden, WorkspaceArena& arena, cudaStream_t stream,
+                          LayerTelemetry& telemetry) {
+  const auto experts = static_cast<std::size_t>(moe.num_experts);
+  const auto assignments = static_cast<std::size_t>(tokens * moe.top_k);
+  WorkspaceArena::Scope scope(arena);
+  float* weights = arena.alloc<float>(assignments);
+  auto* ids = arena.alloc<std::int32_t>(assignments);
+  auto* counts = arena.alloc<std::int32_t>(experts);
+  kernels::launch_moe_router_topk_f16(x, moe.router.view().fp16_weight(), weights, ids, counts,
+                                      tokens, hidden, moe.num_experts, moe.norm_topk_prob, stream);
+  std::vector<std::int32_t> host(experts);
+  BARYTE_CUDA_CHECK(cudaMemcpyAsync(host.data(), counts, experts * sizeof(std::int32_t),
+                                    cudaMemcpyDeviceToHost, stream));
+  BARYTE_CUDA_CHECK(cudaStreamSynchronize(stream));
+  telemetry.expert_counts.resize(experts);
+  for (std::size_t e = 0; e < experts; ++e) {
+    telemetry.expert_counts[e] += static_cast<std::uint64_t>(host[e]);
+  }
+  telemetry.routed_tokens += static_cast<std::uint64_t>(tokens);
+}
+
 }  // namespace
 
 void TransformerLayerWorkspace::plan_layer_scratch(ArenaPlan& plan, const ModelConfig& config,
@@ -332,13 +363,26 @@ void TransformerLayerWorkspace::plan_layer_scratch(ArenaPlan& plan, const ModelC
     }
   }
 
+  // Scope 2 (MLP, aliases Attention): `norm_buf`, reused in place as the MLP output, + its scratch
+  ArenaPlan::Scope mlp_scope(plan);
+  plan.alloc_bytes(hidden_bytes);
   bool any_moe = false;
   bool any_dense = false;
   detect_layer_kinds(config, any_moe, any_dense);
+  plan_mlp_scratch(plan, config, max_tokens, any_moe, any_dense, enable_w4a16_scratch);
+}
 
-  // Scope 2a (Dense MLP, aliases Attention):
-  //   `norm_buf` (reused as `proj_out` in down_proj) + `mlp_gate` + `mlp_up`
-  if (any_dense) {
+void TransformerLayerWorkspace::plan_mlp_scratch(ArenaPlan& plan, const ModelConfig& config,
+                                                 std::int64_t max_tokens, bool moe, bool dense,
+                                                 bool enable_w4a16_scratch) {
+  const std::size_t tok_sz = static_cast<std::size_t>(max_tokens);
+  const std::size_t hidden_sz = static_cast<std::size_t>(config.hidden_size);
+  const std::size_t hidden_bytes = checked_mul_size(
+      checked_mul_size(tok_sz, hidden_sz, "Integer overflow in hidden workspace elements"),
+      sizeof(__half), "Integer overflow in hidden workspace bytes");
+
+  // Dense MLP: `mlp_gate` + `mlp_up`
+  if (dense) {
     BARYTE_CHECK(
         config.intermediate_size > 0,
         "TransformerLayerWorkspace requires positive intermediate_size for dense MLP layers");
@@ -347,7 +391,6 @@ void TransformerLayerWorkspace::plan_layer_scratch(ArenaPlan& plan, const ModelC
                          "Integer overflow in dense MLP workspace elements"),
         sizeof(__half), "Integer overflow in dense MLP workspace bytes");
     ArenaPlan::Scope dense_scope(plan);
-    plan.alloc_bytes(hidden_bytes);
     plan.alloc_bytes(inter_bytes);
     plan.alloc_bytes(inter_bytes);
     if (enable_w4a16_scratch) {
@@ -358,9 +401,8 @@ void TransformerLayerWorkspace::plan_layer_scratch(ArenaPlan& plan, const ModelC
     }
   }
 
-  // Scope 2b (Sparse MoE, aliases Attention and Dense MLP):
-  //   `norm_buf` (reused in-place as `proj_out` at final FP32->FP16 cast) + aliased MoE scratch
-  if (any_moe) {
+  // Sparse MoE: aliased routing and expert scratch
+  if (moe) {
     BARYTE_CHECK(
         config.moe_intermediate_size > 0,
         "TransformerLayerWorkspace requires positive moe_intermediate_size for MoE layers");
@@ -411,8 +453,6 @@ void TransformerLayerWorkspace::plan_layer_scratch(ArenaPlan& plan, const ModelC
                                        config.moe_intermediate_size),
       });
 
-      ArenaPlan::Scope moe_scope(plan);
-      plan.alloc_bytes(hidden_bytes);
       {
         ArenaPlan::Scope ref_moe_scope(plan);
         plan.alloc_bytes(moe_scratch_bytes);
@@ -446,7 +486,6 @@ void TransformerLayerWorkspace::plan_layer_scratch(ArenaPlan& plan, const ModelC
       }
     } else {
       ArenaPlan::Scope moe_scope(plan);
-      plan.alloc_bytes(hidden_bytes);
       plan.alloc_bytes(moe_scratch_bytes);
     }
   }
@@ -622,7 +661,8 @@ TransformerLayer TransformerLayer::load_from_w4a16_registry(const ModelConfig& c
                                                             const W4A16QuantConfig& quant_cfg,
                                                             int layer_idx,
                                                             const SafetensorsRegistry& registry,
-                                                            cudaStream_t stream) {
+                                                            cudaStream_t stream,
+                                                            bool fuse_gate_up) {
   BARYTE_CHECK(config.num_hidden_layers > 0, "ModelConfig num_hidden_layers must be positive");
   BARYTE_CHECK(layer_idx >= 0 && layer_idx < config.num_hidden_layers,
                "TransformerLayer::load_from_w4a16_registry layer_idx out of range");
@@ -640,7 +680,7 @@ TransformerLayer TransformerLayer::load_from_w4a16_registry(const ModelConfig& c
   }
 
   W4A16LayerWeights loaded =
-      load_w4a16_layer_weights(config, quant_cfg, layer_idx, registry, stream);
+      load_w4a16_layer_weights(config, quant_cfg, layer_idx, registry, stream, fuse_gate_up);
 
   TransformerLayer layer;
   layer.config_ = config;
@@ -679,12 +719,14 @@ void TransformerLayer::forward(const __half* hidden_in, __half* hidden_out,
                                cudaStream_t stream, LayerTelemetry* telemetry) const {
   BARYTE_CHECK(!input_layernorm_weight_.empty(),
                "TransformerLayer::forward called on empty or moved-from layer");
-  BARYTE_CHECK(!batch.is_ragged,
-               "TransformerLayer::forward ragged ForwardBatch is not yet supported in Phase 1");
-  BARYTE_CHECK(attn_ctx.kv_backend == KVBackend::ContiguousFP16,
-               "TransformerLayer::forward only supports KVBackend::ContiguousFP16 in Phase 1");
+  if (attn_ctx.kv_backend == KVBackend::Paged) {
+    forward_paged(hidden_in, hidden_out, batch, attn_ctx, cublas_handle, workspace, stream,
+                  telemetry);
+    return;
+  }
+  BARYTE_CHECK(!batch.is_ragged, "TransformerLayer::forward ragged batches require paged KV");
   BARYTE_CHECK(attn_ctx.kv_dtype == KVDType::FP16,
-               "TransformerLayer::forward only supports KVDType::FP16 in Phase 1");
+               "TransformerLayer::forward contiguous KV only holds FP16");
   BARYTE_CHECK(attn_ctx.contiguous_kv != nullptr,
                "TransformerLayer::forward requires non-null AttentionContext::contiguous_kv");
   BARYTE_CHECK(batch.batch_size >= 1, "TransformerLayer::forward requires batch_size >= 1");
@@ -849,219 +891,7 @@ void TransformerLayer::forward(const __half* hidden_in, __half* hidden_out,
                                 norm_ptr, total_tokens, hidden_size, eps, stream);
 
     // 10) Sparse-MoE or Dense MLP -> writes output in-place to `norm_ptr` once inputs are consumed
-    if (is_moe_) {
-      const bool pure_fp16_moe = !moe_weights_.has_fused_gate_up() &&
-                                 moe_weights_.router.format() == WeightFormat::FP16 &&
-                                 moe_weights_.gate_proj.format == WeightFormat::FP16 &&
-                                 moe_weights_.up_proj.format == WeightFormat::FP16 &&
-                                 moe_weights_.down_proj.format == WeightFormat::FP16;
-      if (pure_fp16_moe) {
-        const std::size_t moe_scratch_bytes = kernels::ref_moe_device_scratch_bytes(
-            total_tokens, hidden_size, config_.moe_intermediate_size, config_.num_experts,
-            config_.num_experts_per_tok);
-        void* moe_scratch_ptr = workspace.arena.alloc_bytes(moe_scratch_bytes);
-
-        kernels::launch_ref_moe_f16(
-            cublas_handle, norm_ptr, moe_weights_.router.view().fp16_weight(),
-            moe_weights_.gate_proj.fp16_data(), moe_weights_.up_proj.fp16_data(),
-            moe_weights_.down_proj.fp16_data(), norm_ptr, total_tokens, hidden_size,
-            config_.moe_intermediate_size, config_.num_experts, config_.num_experts_per_tok,
-            config_.norm_topk_prob, stream, &workspace.moe_workspace, /*topk_weights_out=*/nullptr,
-            /*topk_ids_out=*/nullptr, moe_scratch_ptr, moe_scratch_bytes);
-      } else {
-        const std::int64_t num_experts = config_.num_experts;
-        const std::int64_t top_k = config_.num_experts_per_tok;
-        const std::int64_t i_moe = config_.moe_intermediate_size;
-        const std::size_t e_count = static_cast<std::size_t>(num_experts);
-        const std::size_t total_assignments = checked_mul_size(
-            static_cast<std::size_t>(total_tokens), static_cast<std::size_t>(top_k),
-            "TransformerLayer::forward MoE total_assignments overflow");
-
-        if (moe_weights_.has_fused_gate_up()) {
-          BARYTE_CHECK(
-              moe_weights_.gate_up_interleaved,
-              "TransformerLayer::forward fused gate_up_proj requires gate_up_interleaved == true");
-          BARYTE_CHECK(moe_weights_.gate_up_proj.out_features == 2 * i_moe &&
-                           moe_weights_.gate_up_proj.in_features == hidden_size,
-                       "TransformerLayer::forward gate_up_proj shape mismatch");
-        }
-
-        auto& moe_ws = workspace.moe_workspace;
-        moe_ws.ensure_host_capacity(total_tokens, num_experts, top_k);
-
-        // Phase 1: Router GEMM -> Top-k softmax -> D2H -> sync (scoped so Phase 2 aliases Phase 1)
-        {
-          WorkspaceArena::Scope route_scope(workspace.arena);
-          const std::size_t router_elems = checked_mul_size(
-              static_cast<std::size_t>(total_tokens), e_count,
-              "TransformerLayer::forward MoE router_logits elements overflow");
-          __half* d_router_logits = workspace.arena.alloc<__half>(router_elems);
-          float* d_topk_weights = workspace.arena.alloc<float>(total_assignments);
-          std::int32_t* d_topk_ids = workspace.arena.alloc<std::int32_t>(total_assignments);
-
-          dispatch_linear(moe_weights_.router.view(), norm_ptr, d_router_logits, total_tokens,
-                          cublas_handle, workspace.arena, stream);
-
-          kernels::launch_ref_topk_softmax_f16(d_router_logits, d_topk_weights, d_topk_ids,
-                                               total_tokens, num_experts, top_k,
-                                               moe_weights_.norm_topk_prob, stream);
-
-          BARYTE_CUDA_CHECK(cudaMemcpyAsync(moe_ws.host_topk_ids.data(), d_topk_ids,
-                                            total_assignments * sizeof(std::int32_t),
-                                            cudaMemcpyDeviceToHost, stream));
-          BARYTE_CUDA_CHECK(cudaMemcpyAsync(moe_ws.host_topk_weights.data(), d_topk_weights,
-                                            total_assignments * sizeof(float),
-                                            cudaMemcpyDeviceToHost, stream));
-          BARYTE_CUDA_CHECK(cudaStreamSynchronize(stream));
-        }
-
-        // Build deterministic CSR expert buckets in (expert_id, token_id) order
-        std::fill_n(moe_ws.host_expert_counts.begin(), e_count, 0);
-        for (std::size_t i = 0; i < total_assignments; ++i) {
-          const std::int32_t expert_id = moe_ws.host_topk_ids[i];
-          BARYTE_CHECK(expert_id >= 0 && static_cast<std::int64_t>(expert_id) < num_experts,
-                       "TransformerLayer::forward MoE topk_ids contains out-of-range expert index");
-          moe_ws.host_expert_counts[static_cast<std::size_t>(expert_id)] += 1;
-        }
-
-        moe_ws.host_expert_offsets[0] = 0;
-        for (std::size_t e = 0; e < e_count; ++e) {
-          moe_ws.host_expert_offsets[e + 1u] =
-              moe_ws.host_expert_offsets[e] + moe_ws.host_expert_counts[e];
-        }
-
-        std::fill_n(moe_ws.host_expert_counts.begin(), e_count, 0);
-        for (std::int64_t t = 0; t < total_tokens; ++t) {
-          const std::size_t base = static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k);
-          for (std::int64_t k = 0; k < top_k; ++k) {
-            const std::size_t idx = base + static_cast<std::size_t>(k);
-            const std::size_t e = static_cast<std::size_t>(moe_ws.host_topk_ids[idx]);
-            const std::size_t dst_pos = static_cast<std::size_t>(moe_ws.host_expert_offsets[e] +
-                                                                 moe_ws.host_expert_counts[e]);
-            moe_ws.host_expert_counts[e] += 1;
-            moe_ws.host_grouped_token_ids[dst_pos] = static_cast<std::int32_t>(t);
-            moe_ws.host_grouped_weights[dst_pos] = moe_ws.host_topk_weights[idx];
-          }
-        }
-
-        // Phase 2: Per-expert mixed-precision execution loop
-        {
-          WorkspaceArena::Scope exec_scope(workspace.arena);
-          std::int32_t* d_grouped_ids = workspace.arena.alloc<std::int32_t>(total_assignments);
-          float* d_grouped_w = workspace.arena.alloc<float>(total_assignments);
-          float* d_accum_f32 =
-              workspace.arena.alloc<float>(static_cast<std::size_t>(hidden_elems));
-          __half* d_expert_io =
-              workspace.arena.alloc<__half>(static_cast<std::size_t>(hidden_elems));
-
-          BARYTE_CUDA_CHECK(cudaMemcpyAsync(d_grouped_ids, moe_ws.host_grouped_token_ids.data(),
-                                            total_assignments * sizeof(std::int32_t),
-                                            cudaMemcpyHostToDevice, stream));
-          BARYTE_CUDA_CHECK(cudaMemcpyAsync(d_grouped_w, moe_ws.host_grouped_weights.data(),
-                                            total_assignments * sizeof(float),
-                                            cudaMemcpyHostToDevice, stream));
-          BARYTE_CUDA_CHECK(cudaMemsetAsync(d_accum_f32, 0,
-                                            static_cast<std::size_t>(hidden_elems) * sizeof(float),
-                                            stream));
-
-          const std::size_t moe_inter_elems = checked_mul_size(
-              static_cast<std::size_t>(total_tokens), static_cast<std::size_t>(i_moe),
-              "TransformerLayer::forward MoE intermediate elements overflow");
-
-          if (moe_weights_.has_fused_gate_up()) {
-            const std::size_t moe_gate_up_elems = checked_mul_size(
-                moe_inter_elems, 2u, "TransformerLayer::forward MoE gate_up elements overflow");
-            __half* d_expert_gate_up = workspace.arena.alloc<__half>(moe_gate_up_elems);
-            __half* d_expert_act = workspace.arena.alloc<__half>(moe_inter_elems);
-
-            for (int e = 0; e < config_.num_experts; ++e) {
-              const std::int64_t count = moe_ws.host_expert_counts[static_cast<std::size_t>(e)];
-              if (count == 0) {
-                continue;
-              }
-              BARYTE_CHECK(count <= total_tokens,
-                           "TransformerLayer::forward MoE expert bucket count exceeds total_tokens");
-              const std::int64_t start = moe_ws.host_expert_offsets[static_cast<std::size_t>(e)];
-              const std::int32_t* expert_token_ids = d_grouped_ids + start;
-              const float* expert_weights = d_grouped_w + start;
-
-              kernels::launch_ref_moe_gather_f16(norm_ptr, expert_token_ids, d_expert_io, count,
-                                                 hidden_size, stream);
-              dispatch_linear(moe_weights_.gate_up_proj.expert_view(e), d_expert_io,
-                              d_expert_gate_up, count, cublas_handle, workspace.arena, stream);
-              kernels::launch_swiglu_interleaved_f16(d_expert_gate_up, d_expert_act, count, i_moe,
-                                                     stream);
-              dispatch_linear(moe_weights_.down_proj.expert_view(e), d_expert_act, d_expert_io,
-                              count, cublas_handle, workspace.arena, stream);
-              kernels::launch_ref_moe_scatter_add_f16_to_f32(d_expert_io, expert_token_ids,
-                                                             expert_weights, d_accum_f32, count,
-                                                             hidden_size, stream);
-            }
-          } else {
-            __half* d_expert_gate = workspace.arena.alloc<__half>(moe_inter_elems);
-            __half* d_expert_up = workspace.arena.alloc<__half>(moe_inter_elems);
-
-            for (int e = 0; e < config_.num_experts; ++e) {
-              const std::int64_t count = moe_ws.host_expert_counts[static_cast<std::size_t>(e)];
-              if (count == 0) {
-                continue;
-              }
-              BARYTE_CHECK(count <= total_tokens,
-                           "TransformerLayer::forward MoE expert bucket count exceeds total_tokens");
-              const std::int64_t start = moe_ws.host_expert_offsets[static_cast<std::size_t>(e)];
-              const std::int32_t* expert_token_ids = d_grouped_ids + start;
-              const float* expert_weights = d_grouped_w + start;
-
-              kernels::launch_ref_moe_gather_f16(norm_ptr, expert_token_ids, d_expert_io, count,
-                                                 hidden_size, stream);
-              dispatch_linear(moe_weights_.gate_proj.expert_view(e), d_expert_io, d_expert_gate,
-                              count, cublas_handle, workspace.arena, stream);
-              dispatch_linear(moe_weights_.up_proj.expert_view(e), d_expert_io, d_expert_up, count,
-                              cublas_handle, workspace.arena, stream);
-              kernels::launch_swiglu_f16(d_expert_gate, d_expert_up, d_expert_gate, count * i_moe,
-                                         stream);
-              dispatch_linear(moe_weights_.down_proj.expert_view(e), d_expert_gate, d_expert_io,
-                              count, cublas_handle, workspace.arena, stream);
-              kernels::launch_ref_moe_scatter_add_f16_to_f32(d_expert_io, expert_token_ids,
-                                                             expert_weights, d_accum_f32, count,
-                                                             hidden_size, stream);
-            }
-          }
-
-          kernels::launch_cast_f32_to_f16(d_accum_f32, norm_ptr, hidden_elems, stream);
-        }
-      }
-
-      if (telemetry != nullptr) {
-        const std::size_t e_count = static_cast<std::size_t>(config_.num_experts);
-        if (telemetry->expert_counts.size() != e_count) {
-          telemetry->expert_counts.assign(e_count, 0);
-        }
-        for (std::size_t e = 0; e < e_count; ++e) {
-          telemetry->expert_counts[e] +=
-              static_cast<std::uint64_t>(workspace.moe_workspace.host_expert_counts[e]);
-        }
-        telemetry->routed_tokens += static_cast<std::uint64_t>(total_tokens);
-      }
-    } else {
-      const std::int64_t inter_size = config_.intermediate_size;
-      const std::int64_t inter_elems = checked_mul_i64(
-          total_tokens, inter_size, "Integer overflow in total_tokens * intermediate_size");
-      const std::size_t inter_bytes =
-          checked_mul_size(static_cast<std::size_t>(inter_elems), sizeof(__half),
-                           "Integer overflow in dense MLP intermediate bytes");
-
-      __half* gate_ptr = static_cast<__half*>(workspace.arena.alloc_bytes(inter_bytes));
-      __half* up_ptr = static_cast<__half*>(workspace.arena.alloc_bytes(inter_bytes));
-
-      dispatch_linear(dense_mlp_weights_.gate_proj.view(), norm_ptr, gate_ptr, total_tokens,
-                      cublas_handle, workspace.arena, stream);
-      dispatch_linear(dense_mlp_weights_.up_proj.view(), norm_ptr, up_ptr, total_tokens,
-                      cublas_handle, workspace.arena, stream);
-      kernels::launch_swiglu_f16(gate_ptr, up_ptr, gate_ptr, inter_elems, stream);
-      dispatch_linear(dense_mlp_weights_.down_proj.view(), gate_ptr, norm_ptr, total_tokens,
-                      cublas_handle, workspace.arena, stream);
-    }
+    reference_mlp(norm_ptr, total_tokens, cublas_handle, workspace, stream, telemetry);
 
     // 11) MLP residual add
     kernels::launch_vector_add_f16(hidden_out, norm_ptr, hidden_out, hidden_elems, stream);
@@ -1069,6 +899,419 @@ void TransformerLayer::forward(const __half* hidden_in, __half* hidden_out,
       accumulate_activation_stats_f16(hidden_out, hidden_elems, telemetry->post_mlp_output,
                                       workspace.telemetry_scratch, stream);
     }
+  }
+}
+
+void TransformerLayer::reference_mlp(__half* norm_ptr, std::int64_t total_tokens,
+                                     cublasHandle_t cublas_handle,
+                                     TransformerLayerWorkspace& workspace, cudaStream_t stream,
+                                     LayerTelemetry* telemetry) const {
+  const std::int64_t hidden_size = config_.hidden_size;
+  const std::int64_t hidden_elems =
+      checked_mul_i64(total_tokens, hidden_size, "Integer overflow in total_tokens * hidden_size");
+  if (is_moe_) {
+    const bool pure_fp16_moe = !moe_weights_.has_fused_gate_up() &&
+                               moe_weights_.router.format() == WeightFormat::FP16 &&
+                               moe_weights_.gate_proj.format == WeightFormat::FP16 &&
+                               moe_weights_.up_proj.format == WeightFormat::FP16 &&
+                               moe_weights_.down_proj.format == WeightFormat::FP16;
+    if (pure_fp16_moe) {
+      const std::size_t moe_scratch_bytes = kernels::ref_moe_device_scratch_bytes(
+          total_tokens, hidden_size, config_.moe_intermediate_size, config_.num_experts,
+          config_.num_experts_per_tok);
+      void* moe_scratch_ptr = workspace.arena.alloc_bytes(moe_scratch_bytes);
+
+      kernels::launch_ref_moe_f16(
+          cublas_handle, norm_ptr, moe_weights_.router.view().fp16_weight(),
+          moe_weights_.gate_proj.fp16_data(), moe_weights_.up_proj.fp16_data(),
+          moe_weights_.down_proj.fp16_data(), norm_ptr, total_tokens, hidden_size,
+          config_.moe_intermediate_size, config_.num_experts, config_.num_experts_per_tok,
+          config_.norm_topk_prob, stream, &workspace.moe_workspace, /*topk_weights_out=*/nullptr,
+          /*topk_ids_out=*/nullptr, moe_scratch_ptr, moe_scratch_bytes);
+    } else {
+      const std::int64_t num_experts = config_.num_experts;
+      const std::int64_t top_k = config_.num_experts_per_tok;
+      const std::int64_t i_moe = config_.moe_intermediate_size;
+      const std::size_t e_count = static_cast<std::size_t>(num_experts);
+      const std::size_t total_assignments = checked_mul_size(
+          static_cast<std::size_t>(total_tokens), static_cast<std::size_t>(top_k),
+          "TransformerLayer::forward MoE total_assignments overflow");
+
+      if (moe_weights_.has_fused_gate_up()) {
+        BARYTE_CHECK(
+            moe_weights_.gate_up_interleaved,
+            "TransformerLayer::forward fused gate_up_proj requires gate_up_interleaved == true");
+        BARYTE_CHECK(moe_weights_.gate_up_proj.out_features == 2 * i_moe &&
+                         moe_weights_.gate_up_proj.in_features == hidden_size,
+                     "TransformerLayer::forward gate_up_proj shape mismatch");
+      }
+
+      auto& moe_ws = workspace.moe_workspace;
+      moe_ws.ensure_host_capacity(total_tokens, num_experts, top_k);
+
+      // Phase 1: Router GEMM -> Top-k softmax -> D2H -> sync (scoped so Phase 2 aliases Phase 1)
+      {
+        WorkspaceArena::Scope route_scope(workspace.arena);
+        const std::size_t router_elems = checked_mul_size(
+            static_cast<std::size_t>(total_tokens), e_count,
+            "TransformerLayer::forward MoE router_logits elements overflow");
+        __half* d_router_logits = workspace.arena.alloc<__half>(router_elems);
+        float* d_topk_weights = workspace.arena.alloc<float>(total_assignments);
+        std::int32_t* d_topk_ids = workspace.arena.alloc<std::int32_t>(total_assignments);
+
+        dispatch_linear(moe_weights_.router.view(), norm_ptr, d_router_logits, total_tokens,
+                        cublas_handle, workspace.arena, stream);
+
+        kernels::launch_ref_topk_softmax_f16(d_router_logits, d_topk_weights, d_topk_ids,
+                                             total_tokens, num_experts, top_k,
+                                             moe_weights_.norm_topk_prob, stream);
+
+        BARYTE_CUDA_CHECK(cudaMemcpyAsync(moe_ws.host_topk_ids.data(), d_topk_ids,
+                                          total_assignments * sizeof(std::int32_t),
+                                          cudaMemcpyDeviceToHost, stream));
+        BARYTE_CUDA_CHECK(cudaMemcpyAsync(moe_ws.host_topk_weights.data(), d_topk_weights,
+                                          total_assignments * sizeof(float),
+                                          cudaMemcpyDeviceToHost, stream));
+        BARYTE_CUDA_CHECK(cudaStreamSynchronize(stream));
+      }
+
+      // Build deterministic CSR expert buckets in (expert_id, token_id) order
+      std::fill_n(moe_ws.host_expert_counts.begin(), e_count, 0);
+      for (std::size_t i = 0; i < total_assignments; ++i) {
+        const std::int32_t expert_id = moe_ws.host_topk_ids[i];
+        BARYTE_CHECK(expert_id >= 0 && static_cast<std::int64_t>(expert_id) < num_experts,
+                     "TransformerLayer::forward MoE topk_ids contains out-of-range expert index");
+        moe_ws.host_expert_counts[static_cast<std::size_t>(expert_id)] += 1;
+      }
+
+      moe_ws.host_expert_offsets[0] = 0;
+      for (std::size_t e = 0; e < e_count; ++e) {
+        moe_ws.host_expert_offsets[e + 1u] =
+            moe_ws.host_expert_offsets[e] + moe_ws.host_expert_counts[e];
+      }
+
+      std::fill_n(moe_ws.host_expert_counts.begin(), e_count, 0);
+      for (std::int64_t t = 0; t < total_tokens; ++t) {
+        const std::size_t base = static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k);
+        for (std::int64_t k = 0; k < top_k; ++k) {
+          const std::size_t idx = base + static_cast<std::size_t>(k);
+          const std::size_t e = static_cast<std::size_t>(moe_ws.host_topk_ids[idx]);
+          const std::size_t dst_pos = static_cast<std::size_t>(moe_ws.host_expert_offsets[e] +
+                                                               moe_ws.host_expert_counts[e]);
+          moe_ws.host_expert_counts[e] += 1;
+          moe_ws.host_grouped_token_ids[dst_pos] = static_cast<std::int32_t>(t);
+          moe_ws.host_grouped_weights[dst_pos] = moe_ws.host_topk_weights[idx];
+        }
+      }
+
+      // Phase 2: Per-expert mixed-precision execution loop
+      {
+        WorkspaceArena::Scope exec_scope(workspace.arena);
+        std::int32_t* d_grouped_ids = workspace.arena.alloc<std::int32_t>(total_assignments);
+        float* d_grouped_w = workspace.arena.alloc<float>(total_assignments);
+        float* d_accum_f32 =
+            workspace.arena.alloc<float>(static_cast<std::size_t>(hidden_elems));
+        __half* d_expert_io =
+            workspace.arena.alloc<__half>(static_cast<std::size_t>(hidden_elems));
+
+        BARYTE_CUDA_CHECK(cudaMemcpyAsync(d_grouped_ids, moe_ws.host_grouped_token_ids.data(),
+                                          total_assignments * sizeof(std::int32_t),
+                                          cudaMemcpyHostToDevice, stream));
+        BARYTE_CUDA_CHECK(cudaMemcpyAsync(d_grouped_w, moe_ws.host_grouped_weights.data(),
+                                          total_assignments * sizeof(float),
+                                          cudaMemcpyHostToDevice, stream));
+        BARYTE_CUDA_CHECK(cudaMemsetAsync(d_accum_f32, 0,
+                                          static_cast<std::size_t>(hidden_elems) * sizeof(float),
+                                          stream));
+
+        const std::size_t moe_inter_elems = checked_mul_size(
+            static_cast<std::size_t>(total_tokens), static_cast<std::size_t>(i_moe),
+            "TransformerLayer::forward MoE intermediate elements overflow");
+
+        if (moe_weights_.has_fused_gate_up()) {
+          const std::size_t moe_gate_up_elems = checked_mul_size(
+              moe_inter_elems, 2u, "TransformerLayer::forward MoE gate_up elements overflow");
+          __half* d_expert_gate_up = workspace.arena.alloc<__half>(moe_gate_up_elems);
+          __half* d_expert_act = workspace.arena.alloc<__half>(moe_inter_elems);
+
+          for (int e = 0; e < config_.num_experts; ++e) {
+            const std::int64_t count = moe_ws.host_expert_counts[static_cast<std::size_t>(e)];
+            if (count == 0) {
+              continue;
+            }
+            BARYTE_CHECK(count <= total_tokens,
+                         "TransformerLayer::forward MoE expert bucket count exceeds total_tokens");
+            const std::int64_t start = moe_ws.host_expert_offsets[static_cast<std::size_t>(e)];
+            const std::int32_t* expert_token_ids = d_grouped_ids + start;
+            const float* expert_weights = d_grouped_w + start;
+
+            kernels::launch_ref_moe_gather_f16(norm_ptr, expert_token_ids, d_expert_io, count,
+                                               hidden_size, stream);
+            dispatch_linear(moe_weights_.gate_up_proj.expert_view(e), d_expert_io,
+                            d_expert_gate_up, count, cublas_handle, workspace.arena, stream);
+            kernels::launch_swiglu_interleaved_f16(d_expert_gate_up, d_expert_act, count, i_moe,
+                                                   stream);
+            dispatch_linear(moe_weights_.down_proj.expert_view(e), d_expert_act, d_expert_io,
+                            count, cublas_handle, workspace.arena, stream);
+            kernels::launch_ref_moe_scatter_add_f16_to_f32(d_expert_io, expert_token_ids,
+                                                           expert_weights, d_accum_f32, count,
+                                                           hidden_size, stream);
+          }
+        } else {
+          __half* d_expert_gate = workspace.arena.alloc<__half>(moe_inter_elems);
+          __half* d_expert_up = workspace.arena.alloc<__half>(moe_inter_elems);
+
+          for (int e = 0; e < config_.num_experts; ++e) {
+            const std::int64_t count = moe_ws.host_expert_counts[static_cast<std::size_t>(e)];
+            if (count == 0) {
+              continue;
+            }
+            BARYTE_CHECK(count <= total_tokens,
+                         "TransformerLayer::forward MoE expert bucket count exceeds total_tokens");
+            const std::int64_t start = moe_ws.host_expert_offsets[static_cast<std::size_t>(e)];
+            const std::int32_t* expert_token_ids = d_grouped_ids + start;
+            const float* expert_weights = d_grouped_w + start;
+
+            kernels::launch_ref_moe_gather_f16(norm_ptr, expert_token_ids, d_expert_io, count,
+                                               hidden_size, stream);
+            dispatch_linear(moe_weights_.gate_proj.expert_view(e), d_expert_io, d_expert_gate,
+                            count, cublas_handle, workspace.arena, stream);
+            dispatch_linear(moe_weights_.up_proj.expert_view(e), d_expert_io, d_expert_up, count,
+                            cublas_handle, workspace.arena, stream);
+            kernels::launch_swiglu_f16(d_expert_gate, d_expert_up, d_expert_gate, count * i_moe,
+                                       stream);
+            dispatch_linear(moe_weights_.down_proj.expert_view(e), d_expert_gate, d_expert_io,
+                            count, cublas_handle, workspace.arena, stream);
+            kernels::launch_ref_moe_scatter_add_f16_to_f32(d_expert_io, expert_token_ids,
+                                                           expert_weights, d_accum_f32, count,
+                                                           hidden_size, stream);
+          }
+        }
+
+        kernels::launch_cast_f32_to_f16(d_accum_f32, norm_ptr, hidden_elems, stream);
+      }
+    }
+
+    if (telemetry != nullptr) {
+      const std::size_t e_count = static_cast<std::size_t>(config_.num_experts);
+      if (telemetry->expert_counts.size() != e_count) {
+        telemetry->expert_counts.assign(e_count, 0);
+      }
+      for (std::size_t e = 0; e < e_count; ++e) {
+        telemetry->expert_counts[e] +=
+            static_cast<std::uint64_t>(workspace.moe_workspace.host_expert_counts[e]);
+      }
+      telemetry->routed_tokens += static_cast<std::uint64_t>(total_tokens);
+    }
+  } else {
+    const std::int64_t inter_size = config_.intermediate_size;
+    const std::int64_t inter_elems = checked_mul_i64(
+        total_tokens, inter_size, "Integer overflow in total_tokens * intermediate_size");
+    const std::size_t inter_bytes =
+        checked_mul_size(static_cast<std::size_t>(inter_elems), sizeof(__half),
+                         "Integer overflow in dense MLP intermediate bytes");
+
+    __half* gate_ptr = static_cast<__half*>(workspace.arena.alloc_bytes(inter_bytes));
+    __half* up_ptr = static_cast<__half*>(workspace.arena.alloc_bytes(inter_bytes));
+
+    dispatch_linear(dense_mlp_weights_.gate_proj.view(), norm_ptr, gate_ptr, total_tokens,
+                    cublas_handle, workspace.arena, stream);
+    dispatch_linear(dense_mlp_weights_.up_proj.view(), norm_ptr, up_ptr, total_tokens,
+                    cublas_handle, workspace.arena, stream);
+    kernels::launch_swiglu_f16(gate_ptr, up_ptr, gate_ptr, inter_elems, stream);
+    dispatch_linear(dense_mlp_weights_.down_proj.view(), gate_ptr, norm_ptr, total_tokens,
+                    cublas_handle, workspace.arena, stream);
+  }
+}
+
+bool TransformerLayer::uses_fused_moe() const noexcept {
+  return is_moe_ && moe_weights_.gate_up_interleaved && moe_weights_.gate_up_proj.is_w4a16() &&
+         moe_weights_.down_proj.is_w4a16() && !moe_weights_.router.empty() &&
+         moe_weights_.router.is_fp16() && moe_weights_.top_k == 8 &&
+         (moe_weights_.num_experts == 64 || moe_weights_.num_experts == 128);
+}
+
+void TransformerLayer::plan_paged_scratch(ArenaPlan& plan, std::int64_t max_tokens,
+                                          int table_stride) const {
+  BARYTE_CHECK(!input_layernorm_weight_.empty(),
+               "TransformerLayer::plan_paged_scratch called on empty or moved-from layer");
+  BARYTE_CHECK(max_tokens > 0 && max_tokens <= (std::numeric_limits<int>::max)() &&
+                   table_stride > 0,
+               "TransformerLayer::plan_paged_scratch requires positive int32 dimensions");
+  const std::int64_t hidden = config_.hidden_size;
+  const auto row_bytes = [&](std::int64_t width) {
+    return checked_mul_size(static_cast<std::size_t>(max_tokens),
+                            static_cast<std::size_t>(width) * sizeof(__half),
+                            "Integer overflow in paged workspace bytes");
+  };
+
+  ArenaPlan::Scope layer_scope(plan);
+  plan.alloc_bytes(row_bytes((std::max)(hidden, attn_weights_.q_dim)));
+  {
+    ArenaPlan::Scope attn_scope(plan);
+    plan.alloc_bytes(row_bytes(attn_weights_.qkv_dim()));
+    std::size_t scratch = kernels::paged_attention_max_workspace_bytes(
+        static_cast<int>(max_tokens), config_.num_attention_heads, config_.num_key_value_heads,
+        table_stride);
+    if (attn_weights_.qkv_proj.is_w4a16()) {
+      scratch = (std::max)(
+          scratch, max_w4a16_splitk_bytes_up_to(max_tokens, attn_weights_.qkv_dim(), hidden));
+    }
+    if (attn_weights_.o_proj.is_w4a16()) {
+      scratch =
+          (std::max)(scratch, max_w4a16_splitk_bytes_up_to(max_tokens, hidden, attn_weights_.q_dim));
+    }
+    plan.alloc_bytes(scratch);
+  }
+  if (uses_fused_moe()) {
+    ArenaPlan::Scope moe_scope(plan);
+    plan.alloc_bytes(row_bytes(hidden));
+    plan.alloc_bytes(kernels::moe_w4a16_forward_workspace_bytes(
+        max_tokens, config_.num_experts, hidden, config_.moe_intermediate_size, kMoeReduce));
+  } else {
+    TransformerLayerWorkspace::plan_mlp_scratch(
+        plan, config_, max_tokens, is_moe(), !is_moe(),
+        has_w4a16_weights() || moe_weights_.has_fused_gate_up());
+  }
+}
+
+void TransformerLayer::reserve_paged(const PagedKVPool& pool,
+                                     TransformerLayerWorkspace& workspace) const {
+  ArenaPlan plan;
+  plan_paged_scratch(plan, pool.max_tokens(), pool.max_blocks_per_seq());
+  workspace.arena.reserve(plan.peak_bytes());
+}
+
+void TransformerLayer::forward_paged(const __half* hidden_in, __half* hidden_out,
+                                     const ForwardBatch& batch, AttentionContext& attn_ctx,
+                                     cublasHandle_t cublas_handle,
+                                     TransformerLayerWorkspace& workspace, cudaStream_t stream,
+                                     LayerTelemetry* telemetry) const {
+  BARYTE_CHECK(batch.is_ragged && attn_ctx.paged_kv != nullptr,
+               "TransformerLayer::forward paged KV requires a pool and a ragged ForwardBatch");
+  PagedKVPool& pool = *attn_ctx.paged_kv;
+  BARYTE_CHECK(attn_ctx.kv_dtype == pool.format().dtype &&
+                   pool.kv_heads() == config_.num_key_value_heads && layer_idx_ < pool.layers() &&
+                   config_.head_dim == kernels::PagedKVLayerF16::kHeadDim,
+               "TransformerLayer::forward paged KV pool does not match the layer");
+  BARYTE_CHECK(batch.total_tokens == pool.tokens() && batch.num_seqs == pool.rows() &&
+                   batch.total_tokens >= batch.num_seqs && batch.num_seqs > 0,
+               "TransformerLayer::forward batch does not match the last paged KV upload");
+  BARYTE_CHECK(attn_ctx.rope_tables.rotary_dim == config_.head_dim &&
+                   batch.max_kv_len <= attn_ctx.rope_tables.max_seq_len,
+               "TransformerLayer::forward paged KV requires RoPE tables covering every position");
+  BARYTE_CHECK(cublas_handle != nullptr && hidden_in != nullptr && hidden_out != nullptr,
+               "TransformerLayer::forward requires non-null buffers and cublas_handle");
+
+  const std::int64_t tokens = batch.total_tokens;
+  const int tokens_i = static_cast<int>(tokens);
+  const int rows = static_cast<int>(batch.num_seqs);
+  const int q_heads = config_.num_attention_heads;
+  const std::int64_t hidden = config_.hidden_size;
+  const std::int64_t q_dim = attn_weights_.q_dim;
+  const std::int64_t qkv_dim = attn_weights_.qkv_dim();
+  const float eps = config_.rms_norm_eps;
+  WorkspaceArena& arena = workspace.arena;
+  const auto alloc_rows = [&](std::int64_t width) {
+    return arena.alloc<__half>(static_cast<std::size_t>(tokens * width));
+  };
+
+  // `io` holds in turn the input norm, Q, the attention projection and the MLP norm. `mid` holds
+  // QKV and then the attention output. Each stage reads one and writes the other.
+  WorkspaceArena::Scope layer_scope(arena);
+  __half* io = alloc_rows((std::max)(hidden, q_dim));
+  {
+    WorkspaceArena::Scope attn_scope(arena);
+    __half* mid = alloc_rows(qkv_dim);
+    kernels::launch_rmsnorm_f16(hidden_in, input_layernorm_weight_.data_as<__half>(), io, tokens,
+                                hidden, eps, stream);
+    dispatch_linear(attn_weights_.qkv_proj.view(), io, mid, tokens, cublas_handle, arena, stream);
+
+    const auto* q_norm = attn_weights_.q_norm_weight.data_as<__half>();
+    const auto* k_norm = attn_weights_.k_norm_weight.data_as<__half>();
+    if (pool.quantized()) {
+      const kernels::QuantizedKV cache = pool.quantized_layer(layer_idx_);
+      const kernels::QuantizedBatch kv{cache,
+                                       pool.block_tables(),
+                                       batch.seq_lens,
+                                       batch.cu_seqlens_q,
+                                       tokens_i,
+                                       q_heads,
+                                       rows,
+                                       pool.max_blocks_per_seq(),
+                                       cache.ring_pages ? pool.ring_rows() : nullptr};
+      kernels::launch_quantized_scatter({kv, mid, q_norm, k_norm, batch.positions,
+                                         attn_ctx.rope_tables, io, eps, config_.qk_norm_per_head},
+                                        stream);
+      const std::size_t bytes = kernels::quantized_attention_workspace_bytes(kv);
+      WorkspaceArena::Scope scratch_scope(arena);
+      kernels::launch_quantized_attention(kv, io, mid, arena.alloc_bytes(bytes), bytes, stream);
+    } else {
+      const kernels::PagedKVLayerF16 cache = pool.layer(layer_idx_);
+      kernels::launch_qk_norm_rope_scatter_f16(
+          {mid, qkv_dim, q_norm, k_norm, batch.positions, attn_ctx.rope_tables,
+           pool.slot_mapping(), cache, io, tokens_i, q_heads, eps, config_.qk_norm_per_head},
+          stream);
+      const kernels::PagedAttentionF16 attn{io,       cache,   pool.block_tables(),
+                                            batch.seq_lens, batch.cu_seqlens_q, mid,
+                                            tokens_i, q_heads, rows,
+                                            pool.max_blocks_per_seq()};
+      const std::size_t bytes = kernels::paged_attention_workspace_bytes(attn);
+      WorkspaceArena::Scope scratch_scope(arena);
+      kernels::launch_paged_attention_f16(attn, arena.alloc_bytes(bytes), bytes, stream);
+    }
+    dispatch_linear(attn_weights_.o_proj.view(), mid, io, tokens, cublas_handle, arena, stream);
+  }
+
+  // Attention residual and the next norm in one pass (`hidden_out` may alias `hidden_in`)
+  kernels::launch_residual_rmsnorm_f16(io, hidden_in,
+                                       post_attention_layernorm_weight_.data_as<__half>(),
+                                       hidden_out, io, tokens_i, static_cast<int>(hidden), eps,
+                                       stream);
+  if (telemetry != nullptr) {
+    telemetry->layer_idx = layer_idx_;
+    telemetry->is_moe = is_moe_;
+    accumulate_activation_stats_f16(hidden_out, tokens * hidden, telemetry->post_attn_residual,
+                                    workspace.telemetry_scratch, stream);
+  }
+
+  const __half* mlp_out = io;
+  if (uses_fused_moe()) {
+    __half* out = alloc_rows(hidden);
+    {
+      WorkspaceArena::Scope moe_scope(arena);
+      kernels::MoeW4A16Forward moe{};
+      moe.hidden_states = io;
+      moe.router_weight = moe_weights_.router.view().fp16_weight();
+      moe.gate_up_qweight = moe_weights_.gate_up_proj.weight.data_as<std::uint32_t>();
+      moe.gate_up_scales = moe_weights_.gate_up_proj.scales.data_as<__half>();
+      moe.gate_up_zeros = moe_weights_.gate_up_proj.zeros.data_as<std::uint32_t>();
+      moe.down_qweight = moe_weights_.down_proj.weight.data_as<std::uint32_t>();
+      moe.down_scales = moe_weights_.down_proj.scales.data_as<__half>();
+      moe.down_zeros = moe_weights_.down_proj.zeros.data_as<std::uint32_t>();
+      moe.out = out;
+      moe.tokens = tokens;
+      moe.experts = config_.num_experts;
+      moe.hidden = hidden;
+      moe.intermediate = config_.moe_intermediate_size;
+      moe.norm_topk_prob = moe_weights_.norm_topk_prob;
+      moe.mode = kMoeReduce;
+      moe.workspace_bytes = kernels::moe_w4a16_forward_workspace_bytes(
+          tokens, moe.experts, hidden, moe.intermediate, moe.mode);
+      moe.workspace = arena.alloc_bytes(moe.workspace_bytes);
+      kernels::launch_moe_w4a16_forward(moe, stream);
+    }
+    if (telemetry != nullptr) {
+      count_routed_experts(moe_weights_, io, tokens, hidden, arena, stream, *telemetry);
+    }
+    mlp_out = out;
+  } else {
+    reference_mlp(io, tokens, cublas_handle, workspace, stream, telemetry);
+  }
+  kernels::launch_vector_add_f16(hidden_out, mlp_out, hidden_out, tokens * hidden, stream);
+  if (telemetry != nullptr) {
+    accumulate_activation_stats_f16(hidden_out, tokens * hidden, telemetry->post_mlp_output,
+                                    workspace.telemetry_scratch, stream);
   }
 }
 

@@ -6,28 +6,29 @@
 #include "kernels/common/cuda_utils.cuh"
 #include "kernels/elementwise/rope.h"
 #include "runtime/kv_cache/contiguous_kv_cache.h"
+#include "runtime/kv_cache/paged_kv_pool.h"
 
 namespace baryte {
 
 /**
- * @brief Batch execution descriptor supporting uniform contiguous batches (Phase 1) and
- *        ragged continuous batches / chunked prefill (Phase 5) without interface rewrites.
+ * @brief Batch execution descriptor for uniform batches over the contiguous KV cache and ragged
+ *        batches (decodes and prefill chunks packed row after row) over paged KV.
  */
 struct ForwardBatch {
   // Common token-level pointers (device memory)
   const std::int64_t* token_ids{nullptr};  // [total_tokens] (used by TransformerModel)
   const std::int64_t* positions{nullptr};  // optional [total_tokens]; nullptr auto-generates in Phase 1
 
-  // Phase 1 uniform contiguous batch dimensions (`is_ragged == false`)
+  // Uniform contiguous batch dimensions (`is_ragged == false`)
   std::int64_t batch_size{0};
   std::int64_t seq_len{0};
   std::int64_t total_tokens{0};
 
-  // Phase 5 ragged continuous batching metadata (`is_ragged == true`)
+  // Ragged batch metadata (`is_ragged == true`)
   bool is_ragged{false};
   bool is_decode_only{false};
   std::int64_t num_seqs{0};
-  const std::int32_t* cu_seqlens_q{nullptr};  // [num_seqs + 1] device cumulative query offsets
+  const std::int32_t* cu_seqlens_q{nullptr};  // [num_seqs + 1] device offsets, null if decode-only
   const std::int32_t* seq_lens{nullptr};      // [num_seqs] device total KV lengths incl. current step
   std::int64_t max_q_len{0};
   std::int64_t max_kv_len{0};
@@ -50,17 +51,31 @@ struct ForwardBatch {
     b.max_q_len = seq_len;
     return b;
   }
+
+  /**
+   * @brief Describes the pool's last `try_upload`. Every row must bring at least one new token.
+   */
+  [[nodiscard]] static ForwardBatch from_paged(const PagedKVPool& pool) {
+    BARYTE_CHECK(pool.rows() > 0 && pool.min_new_tokens() > 0,
+                 "ForwardBatch::from_paged requires an uploaded batch with new tokens in every row");
+    ForwardBatch b{};
+    b.token_ids = pool.has_token_ids() ? pool.token_ids() : nullptr;
+    b.positions = pool.positions();
+    b.total_tokens = pool.tokens();
+    b.is_ragged = true;
+    b.is_decode_only = pool.max_new_tokens() == 1;
+    b.num_seqs = pool.rows();
+    b.cu_seqlens_q = b.is_decode_only ? nullptr : pool.cu_seqlens_q();
+    b.seq_lens = pool.seq_lens();
+    b.max_q_len = pool.max_new_tokens();
+    b.max_kv_len = pool.max_seq_len();
+    return b;
+  }
 };
 
 enum class KVBackend : std::uint8_t {
-  ContiguousFP16 = 0,  // Phase 1 ContiguousKVCache
-  Paged = 1,           // Phases 4–5 Block-level Paged KV cache
-};
-
-enum class KVDType : std::uint8_t {
-  FP16 = 0,
-  INT8 = 1,
-  INT4_KIVI = 2,
+  ContiguousFP16 = 0,  // ContiguousKVCache with the reference attention and MoE paths
+  Paged = 1,           // PagedKVPool with the fused kernels
 };
 
 /**
@@ -70,15 +85,8 @@ struct AttentionContext {
   KVBackend kv_backend{KVBackend::ContiguousFP16};
   KVDType kv_dtype{KVDType::FP16};
 
-  // Phase 1 contiguous KV cache (`kv_backend == KVBackend::ContiguousFP16`)
-  ContiguousKVCache* contiguous_kv{nullptr};
-
-  // Phases 4–5 paged KV cache descriptors (`kv_backend == KVBackend::Paged`)
-  void* paged_kv_pool{nullptr};
-  const std::int32_t* block_tables{nullptr};  // [num_seqs, max_blocks_per_seq] device
-  const std::int32_t* slot_mapping{nullptr};  // [total_tokens] device
-  int block_size{0};
-  int max_blocks_per_seq{0};
+  ContiguousKVCache* contiguous_kv{nullptr};  // set for KVBackend::ContiguousFP16
+  PagedKVPool* paged_kv{nullptr};             // set for KVBackend::Paged
 
   // Precomputed RoPE cos/sin tables (shared read-only across all layers)
   kernels::RopeTablesView rope_tables{};
@@ -89,6 +97,16 @@ struct AttentionContext {
     ctx.kv_backend = KVBackend::ContiguousFP16;
     ctx.kv_dtype = KVDType::FP16;
     ctx.contiguous_kv = &kv_cache;
+    ctx.rope_tables = rope_tables;
+    return ctx;
+  }
+
+  [[nodiscard]] static AttentionContext from_paged_kv(
+      PagedKVPool& pool, kernels::RopeTablesView rope_tables = {}) noexcept {
+    AttentionContext ctx{};
+    ctx.kv_backend = KVBackend::Paged;
+    ctx.kv_dtype = pool.format().dtype;
+    ctx.paged_kv = &pool;
     ctx.rope_tables = rope_tables;
     return ctx;
   }
