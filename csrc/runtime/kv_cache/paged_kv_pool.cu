@@ -22,6 +22,22 @@ __global__ void copy_block_kernel(uint4* pool, std::size_t plane, std::size_t bl
   }
 }
 
+// Reads a batch over the bus. A kernel gets a few KB sooner than the copy engine, which has to be
+// switched to and from between two forwards.
+__global__ void upload_kernel(uint4* batch, const uint4* staging, int count) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x)
+    batch[i] = staging[i];
+}
+
+__global__ void resolve_token_ids_kernel(std::int64_t* ids, const std::int32_t* offsets,
+                                         const std::int32_t* sequences, const std::int32_t* newest,
+                                         int rows) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows || sequences[row] < 0) return;
+  auto& id = ids[offsets[row]];
+  if (id == PagedKVPool::kNewest) id = newest[sequences[row]];
+}
+
 kernels::KVFormat kernel_format(KVDType dtype) {
   switch (dtype) {
     case KVDType::INT8: return kernels::KVFormat::kInt8;
@@ -86,8 +102,10 @@ PagedKVPool::PagedKVPool(PagedKVCacheManager& manager, int layers, int kv_heads,
   at_.offsets = at_.lengths + rows * word;
   at_.rings = at_.offsets + (rows + 1) * word;
   at_.tables = at_.rings + rows * word;
-  batch_.allocate(at_.tables + checked_mul_size(rows, stride_ * word, "Paged KV table overflow"));
-  staging_.allocate(batch_.size_bytes());
+  batch_.allocate(kernels::align_up(
+      at_.tables + checked_mul_size(rows, stride_ * word, "Paged KV table overflow"), sizeof(uint4)));
+  for (auto& s : staging_) s.data.allocate(batch_.size_bytes());
+  newest_.allocate(rows * word);
   seen_.resize(rows);
   unwritten_.assign(rows, -1);
 }
@@ -158,9 +176,11 @@ void PagedKVPool::fork(int parent, int child, cudaStream_t stream) {
 }
 
 bool PagedKVPool::try_upload(std::span<const Row> batch, cudaStream_t stream,
-                             std::span<const std::int64_t> token_ids) {
-  if (batch.size() > seen_.size()) throw std::invalid_argument("Too many paged KV sequences");
-  const auto status = cudaEventQuery(uploaded_.get());
+                             std::span<const std::int64_t> token_ids, int pad_to) {
+  if (batch.size() > seen_.size() || pad_to > max_rows())
+    throw std::invalid_argument("Too many paged KV sequences");
+  Staging& next = staging_[1 - current_];
+  const auto status = cudaEventQuery(next.uploaded.get());
   if (status == cudaErrorNotReady) return false;
   BARYTE_CUDA_CHECK(status);
 
@@ -189,17 +209,21 @@ bool PagedKVPool::try_upload(std::span<const Row> batch, cudaStream_t stream,
   }
   if (!token_ids.empty() && token_ids.size() != static_cast<std::size_t>(total))
     throw std::invalid_argument("Paged KV batch needs one token ID per new token");
+  const int live = static_cast<int>(batch.size()), rows = std::max(live, pad_to);
+  if (rows - live > max_tokens_ - total)
+    throw std::invalid_argument("Paged KV filler rows exceed the token capacity");
 
-  auto* base = staging_.data_as<unsigned char>();
+  auto* base = next.data.data_as<unsigned char>();
   const auto words = [&](std::size_t offset) {
     return reinterpret_cast<std::int32_t*>(base + offset);
   };
+  auto* ids_out = reinterpret_cast<std::int64_t*>(base);
   auto* positions = reinterpret_cast<std::int64_t*>(base + at_.positions);
   auto* slots = words(at_.slots);
   auto* lengths = words(at_.lengths);
   auto* offsets = words(at_.offsets);
   auto* rings = words(at_.rings);
-  std::copy(token_ids.begin(), token_ids.end(), staging_.data_as<std::int64_t>());
+  bool newest = rows > live;  // graphs are captured from fillers, and what they replay may need it
   int token = 0;
   for (std::size_t i = 0; i < batch.size(); ++i) {
     const Row row = batch[i];
@@ -213,31 +237,57 @@ bool PagedKVPool::try_upload(std::span<const Row> batch, cudaStream_t stream,
     for (int pos = length - row.new_tokens; pos < length; ++pos, ++token) {
       slots[token] = ids[pos / kBlock] * kBlock + pos % kBlock;
       positions[token] = pos;
+      if (token_ids.empty()) continue;
+      const auto id = ids_out[token] = token_ids[token];
+      if (id < 0 && (id != kNewest || row.new_tokens != 1))
+        throw std::invalid_argument("Invalid paged KV token ID");
+      newest |= id < 0;
     }
   }
-  offsets[batch.size()] = total;
-
-  if (!batch.empty()) {
-    BARYTE_CUDA_CHECK(cudaMemcpyAsync(batch_.data(), base,
-                                      at_.tables + batch.size() * stride_ * sizeof(std::int32_t),
-                                      cudaMemcpyHostToDevice, stream));
-    BARYTE_CUDA_CHECK(cudaEventRecord(uploaded_.get(), stream));
+  for (int i = live; i < rows; ++i, ++token) {
+    std::fill_n(words(at_.tables) + std::size_t(i) * stride_, stride_, -1);
+    lengths[i] = 0;
+    offsets[i] = token;
+    rings[i] = slots[token] = -1;
+    positions[token] = 0;
+    ids_out[token] = -1;  // embeds as zeros
   }
-  rows_ = static_cast<int>(batch.size());
-  tokens_ = total;
-  min_new_ = batch.empty() ? 0 : shortest;
+  offsets[rows] = token;
+  if (rows > live) shortest = std::min(shortest, 1), longest = std::max(longest, 1);
+
+  if (rows) {
+    const auto bytes = at_.tables + std::size_t(rows) * stride_ * sizeof(std::int32_t);
+    const int count = static_cast<int>((bytes + sizeof(uint4) - 1) / sizeof(uint4));
+    upload_kernel<<<std::min((count + 255) / 256, 128), 256, 0, stream>>>(
+        batch_.data_as<uint4>(), next.data.data_as<uint4>(), count);
+    BARYTE_CUDA_CHECK_LAST();
+    BARYTE_CUDA_CHECK(cudaEventRecord(next.uploaded.get(), stream));
+  }
+  current_ = 1 - current_;
+  live_ = live;
+  rows_ = rows;
+  tokens_ = token;
+  min_new_ = rows ? shortest : 0;
   max_new_ = longest;
   max_len_ = max_len;
-  has_ids_ = !token_ids.empty();
+  has_ids_ = !token_ids.empty() || !total;
+  has_newest_ = newest;
   return true;
 }
 
+void PagedKVPool::resolve_token_ids(cudaStream_t stream) {
+  if (!has_newest_) return;
+  resolve_token_ids_kernel<<<(rows_ + 255) / 256, 256, 0, stream>>>(
+      token_ids(), cu_seqlens_q(), ring_rows(), newest_tokens(), rows_);
+  BARYTE_CUDA_CHECK_LAST();
+}
+
 void PagedKVPool::commit() {
-  // The staging buffer keeps the last upload until the next one.
-  const auto* base = staging_.data_as<unsigned char>();
+  // The staging buffer keeps the last upload until the one after the next.
+  const auto* base = staging_[current_].data.data_as<unsigned char>();
   const auto* lengths = reinterpret_cast<const std::int32_t*>(base + at_.lengths);
   const auto* sequences = reinterpret_cast<const std::int32_t*>(base + at_.rings);
-  for (int i = 0; i < rows_; ++i) {
+  for (int i = 0; i < live_; ++i) {
     const int sequence = sequences[i];
     if (manager_.active(sequence))
       unwritten_[sequence] = manager_.seq_len(sequence) > lengths[i] ? lengths[i] : -1;

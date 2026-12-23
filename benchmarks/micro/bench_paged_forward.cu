@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "core/cuda_graph.h"
 #include "kernels/linear/cublas_gemm.h"
 #include "micro/bench_harness.h"
 #include "runtime/model/transformer_model.h"
@@ -165,15 +166,19 @@ struct Bench {
   }
 
   // Captures decode forwards only, so anything but kernel launches in the trace belongs to them.
-  void trace(int kind, int rows, int context) {
+  void trace(int kind, int rows, int context, bool replay) {
     Path path(kind, model, text, rows, context + kWarmup + kTraced, kFill, blas, stream.get());
     path.fill(context);
     for (int i = 0; i < kWarmup; ++i) {
       path.step(1);
       stream.synchronize();
     }
+    CudaGraph graph;
+    if (replay) graph = CudaGraph(stream.get(), [&] { path.forward(); });
+    stream.synchronize();
     BARYTE_CUDA_CHECK(cudaProfilerStart());
-    for (int i = 0; i < kTraced; ++i) path.paged() ? path.forward() : path.step(1);
+    for (int i = 0; i < kTraced; ++i)
+      replay ? graph.launch(stream.get()) : path.paged() ? path.forward() : path.step(1);
     stream.synchronize();
     BARYTE_CUDA_CHECK(cudaProfilerStop());
   }
@@ -189,7 +194,7 @@ std::vector<int> parse_list(const std::string& csv) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  std::string dir, tokens, trace;
+  std::string dir, tokens, trace, replay = "0";
   std::vector<int> batches{1, 8, 32}, prefills{128, 512};
   int context = 256;
   for (int i = 1; i < argc; i += 2) {
@@ -201,13 +206,15 @@ int main(int argc, char** argv) try {
     else if (flag == "--prefills") prefills = parse_list(value);
     else if (flag == "--context") context = std::stoi(value);
     else if (flag == "--trace") trace = value;
+    else if (flag == "--replay") replay = value;
     else throw std::invalid_argument("Unknown flag " + flag);
   }
   if (dir.empty() || tokens.empty()) {
     std::fprintf(stderr,
                  "Usage: baryte_bench_paged_forward --model-dir <dir> --tokens <raw int32 file>\n"
                  "       [--batches 1,8,32] [--prefills 128,512] [--context 256]\n"
-                 "       [--trace contiguous|paged_fp16|paged_kivi]  (first batch size, for nsys)\n");
+                 "       [--trace contiguous|paged_fp16|paged_kivi [--replay 1]]  (first batch size, for\n"
+                 "       nsys, --replay from a CUDA graph)\n");
     return 1;
   }
   Text text;
@@ -228,7 +235,8 @@ int main(int argc, char** argv) try {
   if (!trace.empty()) {
     const auto kind = std::find(kPaths.begin(), kPaths.end(), trace) - kPaths.begin();
     BARYTE_CHECK(kind < 3 && !batches.empty(), "Unknown path: " + trace);
-    bench.trace(int(kind), batches[0], context);
+    BARYTE_CHECK(replay == "0" || kind, "The contiguous path cannot be captured");
+    bench.trace(int(kind), batches[0], context, replay != "0");
     return 0;
   }
   std::printf("# %s\nmode,path,rows,tokens_per_row,context,gpu_ms_p50,gpu_ms_p95,submit_ms_p50\n",

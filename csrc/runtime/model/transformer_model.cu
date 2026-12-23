@@ -497,6 +497,7 @@ __half* TransformerModel::forward_logits(const ForwardBatch& batch, AttentionCon
   __half* hidden_ptr = workspace.layer_workspace.arena.alloc<__half>(hidden_elems);
 
   // 1) Token embedding lookup
+  if (paged) attn_ctx.paged_kv->resolve_token_ids(stream);
   kernels::launch_embedding_f16(embed_tokens_weight_.data_as<__half>(), batch.token_ids, hidden_ptr,
                                 total_tokens, vocab_size, hidden_size, stream);
   if (telemetry != nullptr) {

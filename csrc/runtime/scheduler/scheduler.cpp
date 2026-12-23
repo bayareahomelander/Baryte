@@ -32,6 +32,7 @@ Scheduler::Scheduler(PagedKVCacheManager& manager, PagedKVPool& pool, Config con
   }
   running_.reserve(slots);
   scratch_.reserve(slots);
+  for (auto& sampled : open_) sampled.reserve(slots);
   rows_.reserve(slots);
   samples_.reserve(slots);
   outputs_.reserve(slots);
@@ -48,28 +49,33 @@ RequestId Scheduler::submit(Request request) {
   const auto cached = static_cast<std::int64_t>(request.prompt.size()) + request.max_new_tokens - 1;
   if (cached > cfg.max_seq_len || blocks_for(static_cast<int>(cached)) > cfg.num_blocks)
     throw std::invalid_argument("Request does not fit the KV cache even on its own");
-  Sequence s{next_id_, 0, request.samples - 1, static_cast<int>(cached) + 1, -1, 0,
-             std::move(request.prompt), std::move(request.stop_ids)};
-  s.tokens.reserve(static_cast<std::size_t>(s.limit));
+  auto s = std::make_shared<Sequence>(
+      Sequence{next_id_, 0, request.samples - 1, static_cast<int>(cached) + 1, -1, 0, 0, false,
+               std::move(request.prompt), std::move(request.stop_ids)});
+  s->tokens.reserve(static_cast<std::size_t>(s->limit));
   waiting_.push_back(std::move(s));
   return next_id_++;
 }
 
-int Scheduler::pending(const Sequence& s) const {
-  return static_cast<int>(s.tokens.size()) - manager_.seq_len(s.slot);
-}
+int Scheduler::pending(const Sequence& s) const { return s.length() - manager_.seq_len(s.slot); }
 
 bool Scheduler::admissible(const Sequence& s) const {
   int slots = static_cast<int>(free_slots_.size()) - 1 - s.forks;
   // Beyond the prompt and its first decode, leave every running sequence a block to grow into.
   int blocks = manager_.num_free_blocks() - num_running() -
-               blocks_for(std::min(static_cast<int>(s.tokens.size()) + 1, s.limit - 1));
-  for (const Sequence& r : running_) {
-    slots -= r.forks;
-    blocks -= blocks_for(static_cast<int>(r.tokens.size())) -
-              static_cast<int>(manager_.block_table(r.slot).size());
+               blocks_for(std::min(s.length() + 1, s.limit - 1));
+  for (const SequencePtr& r : running_) {
+    slots -= r->forks;
+    blocks -=
+        blocks_for(r->length()) - static_cast<int>(manager_.block_table(r->slot).size());
   }
   return slots >= 0 && blocks >= 0;
+}
+
+int Scheduler::take_slot() {
+  const int slot = free_slots_.back();
+  free_slots_.pop_back();
+  return slot;
 }
 
 void Scheduler::take_chunk(Sequence& s) {
@@ -84,6 +90,26 @@ void Scheduler::take_chunk(Sequence& s) {
   budget_ -= n;
 }
 
+// The next row gives the sequence its next token, and samples that share the prompt their first one.
+void Scheduler::add_samples(const SequencePtr& s, std::vector<SequencePtr>& sampled) {
+  const bool last = s->length() + 1 == s->limit;
+  const int row = static_cast<int>(rows_.size()), forks = std::exchange(s->forks, 0);
+  for (int k = 0; k <= forks; ++k) {
+    SequencePtr who = s;
+    if (k) {
+      who = std::make_shared<Sequence>(*s);
+      who->tokens.reserve(static_cast<std::size_t>(s->limit));
+      who->index += k;
+      who->unknown = 0;
+      who->slot = last ? -1 : take_slot();
+      if (!last) forks_.push_back({s, who});
+    }
+    ++who->unknown;
+    samples_.push_back({who->request, who->index, row, last ? -1 : who->slot});
+    sampled.push_back(std::move(who));
+  }
+}
+
 void Scheduler::release(Sequence& s) {
   manager_.evict(s.slot);
   free_slots_.push_back(s.slot);
@@ -91,104 +117,119 @@ void Scheduler::release(Sequence& s) {
 }
 
 void Scheduler::preempt_newest() {
-  release(running_.back());
+  release(*running_.back());
   waiting_.push_front(std::move(running_.back()));
   running_.pop_back();
   ++preemptions_;
 }
 
+// The last planned step is on the stream by now, and whatever follows runs after it. So its K/V can be
+// shared with other samples, and the slots of sequences it completes are free.
+void Scheduler::settle() {
+  // Throws if that step was not committed, before anything here has changed.
+  for (const Fork& f : forks_) pool_.fork(f.parent->slot, f.child->slot, stream_);
+  scratch_.clear();
+  auto fork = forks_.begin();
+  for (const SequencePtr& s : running_) {
+    if (s->length() == s->limit) {
+      release(*s);
+      continue;
+    }
+    scratch_.push_back(s);
+    for (; fork != forks_.end() && fork->parent == s; ++fork) scratch_.push_back(fork->child);
+  }
+  running_.swap(scratch_);
+  forks_.clear();
+}
+
 Scheduler::Step Scheduler::next() {
-  if (open_) throw std::logic_error("The last scheduler step was not finished");
+  if (num_open_ == kMaxOpenSteps)
+    throw std::logic_error("Too many scheduler steps are waiting for their tokens");
+  settle();
   rows_.clear();
   token_ids_.clear();
   samples_.clear();
-  if (idle()) return {};
   budget_ = config_.max_batched_tokens;
-  for (Sequence& s : running_) s.chunk = 0;
 
   // Decodes, oldest first. A victim is never in the batch yet, because it is at least as new as the
   // sequence that needs its blocks.
   for (std::size_t i = 0; i < running_.size(); ++i) {
-    if (pending(running_[i]) != 1) continue;
-    while (i < running_.size() && !pool_.append(running_[i].slot, 1, stream_)) preempt_newest();
+    if (pending(*running_[i]) != 1) continue;
+    while (i < running_.size() && !pool_.append(running_[i]->slot, 1, stream_)) preempt_newest();
     if (i == running_.size()) break;
-    running_[i].chunk = 1;
+    running_[i]->chunk = 1;
     --budget_;
   }
-  for (Sequence& s : running_) {
-    if (!s.chunk) take_chunk(s);
+  for (const SequencePtr& s : running_) {
+    if (!s->chunk) take_chunk(*s);
   }
-  while (budget_ > 0 && !waiting_.empty() && admissible(waiting_.front())) {
+  // A sequence that was preempted with a token still on its way can only be replayed once it is here.
+  while (budget_ > 0 && !waiting_.empty() && !waiting_.front()->unknown &&
+         admissible(*waiting_.front())) {
     running_.push_back(std::move(waiting_.front()));
     waiting_.pop_front();
-    Sequence& s = running_.back();
-    s.slot = free_slots_.back();
-    free_slots_.pop_back();
+    Sequence& s = *running_.back();
+    s.slot = take_slot();
     if (!manager_.allocate(s.slot)) throw std::logic_error("Scheduler slot allocation failed");
     take_chunk(s);
   }
 
+  auto& sampled = open_[static_cast<std::size_t>((oldest_ + num_open_) % kMaxOpenSteps)];
   int sampled_rows = 0;
   for (const bool partial : {false, true}) {
-    for (const Sequence& s : running_) {
-      if (!s.chunk || (pending(s) > 0) != partial) continue;
+    for (const SequencePtr& s : running_) {
+      if (!s->chunk || (pending(*s) > 0) != partial) continue;
+      const int chunk = std::exchange(s->chunk, 0);
+      const int end = manager_.seq_len(s->slot), known = static_cast<int>(s->tokens.size());
+      for (int at = end - chunk; at < end; ++at)
+        token_ids_.push_back(at < known ? s->tokens[static_cast<std::size_t>(at)]
+                                        : PagedKVPool::kNewest);
       if (!partial) {
-        for (int k = 0; k <= s.forks; ++k)
-          samples_.push_back({s.request, s.index + k, static_cast<int>(rows_.size())});
+        add_samples(s, sampled);
         ++sampled_rows;
       }
-      rows_.push_back({s.slot, s.chunk});
-      const auto end = s.tokens.begin() + manager_.seq_len(s.slot);
-      token_ids_.insert(token_ids_.end(), end - s.chunk, end);
+      rows_.push_back({s->slot, chunk});
     }
   }
-  // Admitted prompts fit together, so once the decodes are gone one of them can always move.
-  if (rows_.empty()) throw std::logic_error("Scheduler is stuck");
-  open_ = true;
+  if (rows_.empty()) {
+    // Admitted prompts fit together, so once the decodes are gone one of them can always move.
+    if (!idle() && !num_open_) throw std::logic_error("Scheduler is stuck");
+    return {};
+  }
+  ++num_open_;
   return {rows_, token_ids_, samples_, sampled_rows};
 }
 
-FinishReason Scheduler::push(Sequence& s, std::int64_t token) {
-  s.tokens.push_back(token);
-  const bool stop = std::find(s.stop_ids.begin(), s.stop_ids.end(), token) != s.stop_ids.end();
-  const auto reason = stop ? FinishReason::kStop
-                      : static_cast<int>(s.tokens.size()) == s.limit ? FinishReason::kLength
-                                                                     : FinishReason::kNone;
-  outputs_.push_back({s.request, s.index, token, reason});
-  return reason;
-}
-
 std::span<const Scheduler::Output> Scheduler::finish(std::span<const std::int64_t> tokens) {
-  if (!open_) throw std::logic_error("There is no scheduler step to finish");
-  if (tokens.size() != samples_.size())
+  if (!num_open_) throw std::logic_error("There is no scheduler step to finish");
+  auto& sampled = open_[static_cast<std::size_t>(oldest_)];
+  if (tokens.size() != sampled.size())
     throw std::invalid_argument("Scheduler needs one token per sample");
+  settle();
   outputs_.clear();
-  scratch_.clear();
-  auto token = tokens.begin();
-  for (Sequence& s : running_) {
-    if (!s.chunk || pending(s) > 0) {
-      scratch_.push_back(std::move(s));
-      continue;
-    }
-    // Split off the other samples while the parent still ends at the prompt.
-    const int forks = std::exchange(s.forks, 0);
-    std::vector<Sequence> children(static_cast<std::size_t>(forks), s);
-    const bool ended = push(s, *token++) != FinishReason::kNone;
-    const int parent = s.slot;
-    if (!ended) scratch_.push_back(std::move(s));
-    for (int k = 1; Sequence& child : children) {
-      child.index += k++;
-      child.tokens.reserve(static_cast<std::size_t>(child.limit));
-      if (push(child, *token++) != FinishReason::kNone) continue;
-      child.slot = free_slots_.back();
-      free_slots_.pop_back();
-      pool_.fork(parent, child.slot, stream_);
-      scratch_.push_back(std::move(child));
-    }
-    if (ended) release(s);
+  bool any_ended = false;
+  for (std::size_t i = 0; i < sampled.size(); ++i) {
+    Sequence& s = *sampled[i];
+    --s.unknown;
+    if (s.ended) continue;
+    s.tokens.push_back(tokens[i]);
+    const bool stop = std::find(s.stop_ids.begin(), s.stop_ids.end(), tokens[i]) != s.stop_ids.end();
+    const auto reason = stop ? FinishReason::kStop
+                        : static_cast<int>(s.tokens.size()) == s.limit ? FinishReason::kLength
+                                                                       : FinishReason::kNone;
+    outputs_.push_back({s.request, s.index, tokens[i], reason, static_cast<int>(i)});
+    if (reason == FinishReason::kNone) continue;
+    s.ended = any_ended = true;
+    if (s.slot >= 0) release(s);
   }
-  running_.swap(scratch_);
-  open_ = false;
+  if (any_ended) {
+    const auto ended = [](const SequencePtr& s) { return s->ended; };
+    std::erase_if(running_, ended);
+    std::erase_if(waiting_, ended);  // preempted while its last token was on the way
+  }
+  sampled.clear();
+  oldest_ = (oldest_ + 1) % kMaxOpenSteps;
+  --num_open_;
   return outputs_;
 }
 

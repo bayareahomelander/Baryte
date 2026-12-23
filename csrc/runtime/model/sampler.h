@@ -61,6 +61,15 @@ void validate_sampling_params(const SamplingParams& params);
 [[nodiscard]] Top2Diagnostics compute_top2_f16(const __half* logits, int vocab_size);
 
 /**
+ * @brief Picks a token from FP32 or FP16 logits for a given `draw` in [0, 1), which only matters with a
+ *        positive temperature. `launch_select_tokens_f16` follows the same rules on the device.
+ */
+[[nodiscard]] SampleResult sample_token_f32(const float* logits, int vocab_size,
+                                            const SamplingParams& params, double draw);
+[[nodiscard]] SampleResult sample_token_f16(const __half* logits, int vocab_size,
+                                            const SamplingParams& params, double draw);
+
+/**
  * @brief Pure C++20 deterministic token sampler supporting greedy, temperature, top-k, and top-p.
  */
 class Sampler {
@@ -71,6 +80,10 @@ class Sampler {
 
   [[nodiscard]] SampleResult sample_f32(const float* logits, int vocab_size);
   [[nodiscard]] SampleResult sample_f16(const __half* logits, int vocab_size);
+
+  // The draw for the next token, 0 without a temperature. It does not depend on the logits, so it can
+  // be made ahead of them.
+  [[nodiscard]] double draw();
 
   void reset_seed(std::uint64_t seed);
 

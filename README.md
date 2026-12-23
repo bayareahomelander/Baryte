@@ -27,21 +27,24 @@ kernels and the checkpoint format may change.
 - **Continuous batching** through `ServingEngine`: a scheduler that adds prompt chunks
   to the active decodes under a token budget per step, so a long prompt does not stall
   them, and that preempts and replays sequences when KV pages run out.
+- **Decode steps from CUDA graphs**: tokens are selected on the GPU, by the same rules as
+  on the host, and the next decode step is queued before the host has seen them. The GPU
+  does not wait for the host between decode steps.
 - **Offline quantization tools** that write Baryte's `baryte_w4a16_v1` format:
   a streaming round-to-nearest and local AWQ quantizer, and a repacker for existing
   AWQ and GPTQ checkpoints.
 
 Not yet: continuous batching is a C++ class without a server or command-line front end,
-and `baryte_generate` serves one prompt at a time. Tokens are sampled on the host, which
-waits for the logits in every step. Generation defaults to the slower reference path;
-`--kv` selects the paged one. The fused pipeline needs W4A16 experts and 64 or 128 of
-them, and other models use the reference MoE block.
+and `baryte_generate` serves one prompt at a time, sampling on the host. It defaults to
+the slower reference path; `--kv` selects the paged one. The fused pipeline and the
+graphs need W4A16 experts and 64 or 128 of them, and other models use the reference MoE
+block. The FP16 output projection still runs on cuBLAS.
 
 ### Design
 
 The code is split into two layers that never depend on PyTorch:
 
-- `csrc/kernels`: CUDA kernels (attention, normalization, RoPE, MoE, W4A16).
+- `csrc/kernels`: CUDA kernels (attention, normalization, RoPE, MoE, W4A16, sampling).
 - `csrc/runtime`: the safetensors loader, KV cache, transformer model, sampler and scheduler.
 
 Thin `torch.library` bindings live only in `python/baryte_ops`. They exist so
@@ -146,6 +149,6 @@ Pass `--help` to any tool for all of its options.
 | `python/tools` | Quantizer, repacker, tokenizer bridge, test-model generator, real-model audit |
 | `python/eval` | Parity metrics and the MoE quantization study |
 | `benchmarks/micro` | CUDA microbenchmarks, roofline and Nsight helpers |
-| `benchmarks/serving` | Token latency and prefill chunk size under the scheduler |
+| `benchmarks/serving` | Token latency, prefill chunk size and decode steps under the scheduler |
 | `tests` | C++ (GoogleTest) and Python (pytest) tests |
 | `docs/profiling` | Profiling and study reports (Markdown) with their raw audit and study results (JSON) |

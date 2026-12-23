@@ -1,6 +1,5 @@
 #include "runtime/scheduler/serving_engine.h"
 
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -18,6 +17,12 @@ PagedKVCacheManager::Config cache_config(const ModelConfig& model,
   return {config.kv_blocks, config.max_sequences, length};
 }
 
+Top2Diagnostics diagnostics(const kernels::SelectedToken& t) {
+  // A second logit of -Inf, or none at all, leaves an infinite margin.
+  return {t.top_ids[0], t.top_logits[0], t.top_ids[1], t.top_logits[1],
+          t.top_logits[0] - t.top_logits[1]};
+}
+
 }  // namespace
 
 ServingEngine::ServingEngine(const TransformerModel& model, const Config& config)
@@ -26,12 +31,14 @@ ServingEngine::ServingEngine(const TransformerModel& model, const Config& config
       pool_(manager_, model.num_layers(), static_cast<int>(model.config().num_key_value_heads),
             config.batching.max_batched_tokens,
             {config.kv, config.kv_window, config.batching.max_chunk}),
-      scheduler_(manager_, pool_, config.batching, stream_.get()) {
-  model.reserve_paged(pool_, workspace_);
+      scheduler_(manager_, pool_, config.batching, stream_.get()),
+      runner_(model, pool_, stream_.get(),
+              {config.graph_rows.value_or(StepRunner::default_graph_rows(config.max_sequences))}),
+      // A forward that reads MoE routing back waits for the step before it anyway.
+      overlap_(config.overlap && model.uses_fused_moe()) {
   const auto rows = static_cast<std::size_t>(config.max_sequences);
-  logits_.allocate(rows * static_cast<std::size_t>(model.config().vocab_size) * sizeof(__half));
+  rules_.reserve(rows);
   tokens_.reserve(rows);
-  top2_.reserve(rows);
   outputs_.reserve(rows);
 }
 
@@ -49,42 +56,49 @@ RequestId ServingEngine::submit(Request request, SamplingParams sampling) {
   return id;
 }
 
-std::span<const ServingEngine::Output> ServingEngine::step() {
-  outputs_.clear();
+void ServingEngine::launch() {
   const Scheduler::Step step = scheduler_.next();
-  if (step.rows.empty()) return outputs_;
-
-  pool_.wait_upload();
-  if (!pool_.try_upload(step.rows, stream_.get(), step.token_ids))
-    throw std::logic_error("Paged KV upload is still in flight");
-  auto context = AttentionContext::from_paged_kv(pool_, model_.rope_cache().view());
-  const __half* logits = model_.forward_logits(ForwardBatch::from_paged(pool_), context,
-                                               cublas_.get(), workspace_, /*last_token_only=*/true,
-                                               /*logits_out=*/nullptr, stream_.get());
-
-  tokens_.clear();
-  top2_.clear();
-  if (step.sampled_rows) {
-    const auto vocab = static_cast<std::size_t>(model_.config().vocab_size);
-    BARYTE_CUDA_CHECK(cudaMemcpyAsync(logits_.data(), logits,
-                                      step.sampled_rows * vocab * sizeof(__half),
-                                      cudaMemcpyDeviceToHost, stream_.get()));
-    stream_.synchronize();
-    for (const Scheduler::Sample& s : step.samples) {
-      const SampleResult result = samplers_.at(s.request).each[static_cast<std::size_t>(s.index)]
-                                      .sample_f16(logits_.data_as<__half>() + s.row * vocab,
-                                                  static_cast<int>(vocab));
-      tokens_.push_back(result.token_id);
-      top2_.push_back(result.top2);
-    }
+  if (step.rows.empty()) return;
+  rules_.clear();
+  for (const Scheduler::Sample& s : step.samples) {
+    Sampler& sampler = samplers_.at(s.request).each[static_cast<std::size_t>(s.index)];
+    const SamplingParams& p = sampler.params();
+    rules_.push_back({s.row, s.slot, p.temperature, p.top_k, p.top_p, sampler.draw()});
   }
-  for (std::size_t i = 0; const Scheduler::Output& out : scheduler_.finish(tokens_)) {
-    outputs_.push_back({out, top2_[i++]});
+  runner_.enqueue(step.rows, step.token_ids, rules_);
+  decoding_ = step.token_ids.size() == step.rows.size();
+}
+
+std::span<const ServingEngine::Output> ServingEngine::step() {
+  // The tokens of a failed step are lost, and those of the next one would be taken for them.
+  if (std::exchange(failed_, true)) throw std::logic_error("An earlier serving step has failed");
+  advance();
+  failed_ = false;
+  return outputs_;
+}
+
+void ServingEngine::advance() {
+  outputs_.clear();
+  if (!runner_.in_flight()) launch();
+  // Prompt chunks can run for hundreds of milliseconds. A step queued behind them would shut out the
+  // requests that arrive meanwhile, and planning it afterwards takes a small fraction of that time.
+  if (overlap_ && runner_.in_flight() == 1 && decoding_) launch();
+  if (!runner_.in_flight()) return;
+
+  const StepRunner::Result result = runner_.wait();
+  batch_rows_ = result.rows;
+  batch_tokens_ = result.new_tokens;
+  tokens_.clear();
+  for (const kernels::SelectedToken& t : result.selected) {
+    if (t.token < 0) throw std::runtime_error("Logits hold a NaN, a +Inf or nothing finite");
+    tokens_.push_back(t.token);
+  }
+  for (const Scheduler::Output& out : scheduler_.finish(tokens_)) {
+    outputs_.push_back({out, diagnostics(result.selected[static_cast<std::size_t>(out.sample)])});
     if (out.finish == FinishReason::kNone) continue;
     const auto it = samplers_.find(out.request);
     if (--it->second.live == 0) samplers_.erase(it);
   }
-  return outputs_;
 }
 
 }  // namespace baryte

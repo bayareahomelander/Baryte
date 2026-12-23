@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <random>
@@ -62,6 +63,8 @@ Tokens echo(const Request& r, int sample) {
   return out;
 }
 
+// step() learns the tokens of every step before it plans the next. plan() and collect() can also be
+// interleaved, so that the scheduler plans ahead while only the device has the tokens.
 struct Echo {
   static constexpr int kLayers = 2;
   CudaStream stream;
@@ -73,12 +76,21 @@ struct Echo {
   std::map<Key, FinishReason> ended;
   std::vector<std::pair<int, int>> batch;  // slot and new tokens of the last step's rows
   int sampled_rows = 0;
+  std::set<Key> started;
+  struct Open {
+    std::vector<Scheduler::Sample> samples;
+    Tokens tokens;
+  };
+  std::deque<Open> open;
+  std::vector<std::int32_t> newest;  // host copy of the pool's
+  int from_device = 0, dropped = 0;  // rows that took their token there, tokens after a stop
 
   Echo(int blocks, int slots, int max_len, Scheduler::Config config)
       : manager({blocks, slots, max_len}),
         pool(manager, kLayers, 1, config.max_batched_tokens),
         scheduler(manager, pool, config, stream.get()),
-        host(pool.page_bytes() / 2) {
+        host(pool.page_bytes() / 2),
+        newest(slots, -1) {
     // No token looks like this, so a page that was never written cannot pass for one.
     BARYTE_CUDA_CHECK(cudaMemsetAsync(pool.data(), 0xff, pool.page_bytes(), stream.get()));
   }
@@ -99,13 +111,15 @@ struct Echo {
     return hash;
   }
 
-  // False once everything has finished.
-  bool step() {
+  // False if there is nothing left to plan.
+  bool plan() {
     const auto s = scheduler.next();
     batch.clear();
     if (s.rows.empty()) return false;
     pool.wait_upload();
     EXPECT_TRUE(pool.try_upload(s.rows, stream.get(), s.token_ids));
+    pool.resolve_token_ids(stream.get());
+    from_device += int(std::count(s.token_ids.begin(), s.token_ids.end(), PagedKVPool::kNewest));
     cache_tokens_kernel<<<4, 64, 0, stream.get()>>>(
         reinterpret_cast<std::uint16_t*>(pool.data()), host.size() / (2 * kLayers), 2 * kLayers,
         pool.slot_mapping(), pool.token_ids(), pool.positions(), pool.tokens());
@@ -117,22 +131,47 @@ struct Echo {
 
     for (const Row r : s.rows) batch.push_back({r.sequence, r.new_tokens});
     sampled_rows = s.sampled_rows;
-    Tokens tokens;
+    Open step{{s.samples.begin(), s.samples.end()}, {}};
     for (const auto& sample : s.samples) {
       EXPECT_LT(sample.row, s.sampled_rows);
-      const bool first = !made.count({sample.request, sample.index});
-      tokens.push_back(next_token(read(s.rows[sample.row].sequence)) + (first ? sample.index : 0));
+      const bool first = started.insert({sample.request, sample.index}).second;
+      step.tokens.push_back(next_token(read(s.rows[sample.row].sequence)) + (first ? sample.index : 0));
+      if (sample.slot >= 0) newest[sample.slot] = std::int32_t(step.tokens.back());
     }
-    std::size_t i = 0;
-    for (const auto& out : scheduler.finish(tokens)) {
-      EXPECT_EQ(out.request, s.samples[i].request);
-      EXPECT_EQ(out.index, s.samples[i].index);
-      EXPECT_EQ(out.token, tokens[i++]);
-      EXPECT_FALSE(ended.count({out.request, out.index})) << "token after the end";
-      made[{out.request, out.index}].push_back(out.token);
-      if (out.finish != FinishReason::kNone) ended[{out.request, out.index}] = out.finish;
+    BARYTE_CUDA_CHECK(cudaMemcpyAsync(pool.newest_tokens(), newest.data(), newest.size() * sizeof(newest[0]),
+                                      cudaMemcpyHostToDevice, stream.get()));
+    stream.synchronize();
+    open.push_back(std::move(step));
+    return true;
+  }
+
+  // Delivers the tokens of the oldest open step.
+  void collect() {
+    const Open step = std::move(open.front());
+    open.pop_front();
+    int next = 0;
+    const auto skip_to = [&](int sample) {  // only sequences that have ended may be missing
+      for (; next < sample; ++next, ++dropped)
+        EXPECT_TRUE(ended.count({step.samples[next].request, step.samples[next].index}));
+    };
+    for (const auto& out : scheduler.finish(step.tokens)) {
+      const auto& sample = step.samples.at(out.sample);
+      skip_to(out.sample);
+      ++next;
+      const Key key{out.request, out.index};
+      EXPECT_EQ(key, Key(sample.request, sample.index));
+      EXPECT_EQ(out.token, step.tokens[out.sample]);
+      EXPECT_FALSE(ended.count(key)) << "token after the end";
+      made[key].push_back(out.token);
+      if (out.finish != FinishReason::kNone) ended[key] = out.finish;
     }
-    EXPECT_EQ(i, tokens.size());
+    skip_to(int(step.samples.size()));
+  }
+
+  // False once everything has finished.
+  bool step() {
+    if (!plan()) return false;
+    collect();
     return true;
   }
 
@@ -349,6 +388,117 @@ TEST(Scheduler, FuzzedRequestsGenerateWhatTheyWouldAlone) {
   EXPECT_GT(mixed, 100);
 }
 
+// Lengths are known ahead, so without stop tokens the batches are the same as if every token were known,
+// whether pages are ample or sequences have to be preempted for them.
+TEST(Scheduler, PlanningAheadChangesNoBatchWithoutStopTokens) {
+  std::int64_t preemptions = 0;
+  for (std::uint32_t seed = 0; seed < 16; ++seed) {
+    SCOPED_TRACE("seed " + std::to_string(seed));
+    std::vector<Request> requests;
+    std::mt19937 rng(seed);
+    for (int i = 0; i < 20; ++i)
+      requests.push_back(
+          make_request(random_tokens(1 + int(rng() % 60), i), 1 + int(rng() % 50), 1 + i % 5 / 4 * 2));
+    const int blocks = seed % 4 ? 10 + int(rng() % 8) : 60;
+    std::vector<std::vector<std::pair<int, int>>> batches[2];
+    std::map<Key, Tokens> texts[2];
+    for (const int ahead : {0, 1}) {
+      Echo e(blocks, 6, 120, {24, 16});
+      for (const auto& r : requests) e.scheduler.submit(r);
+      while (!e.scheduler.idle()) {
+        while (int(e.open.size()) <= ahead && e.plan()) batches[ahead].push_back(e.batch);
+        e.collect();
+      }
+      EXPECT_EQ(e.from_device > 100, ahead == 1);
+      EXPECT_EQ(e.dropped, 0);
+      e.expect_drained();
+      preemptions += e.scheduler.num_preemptions();
+      texts[ahead] = e.made;
+    }
+    EXPECT_EQ(batches[0], batches[1]);
+    for (int i = 0; i < int(requests.size()); ++i) {
+      for (int k = 0; k < requests[i].samples; ++k) {
+        EXPECT_EQ((texts[0][{i, k}]), echo(requests[i], k));
+        EXPECT_EQ((texts[1][{i, k}]), echo(requests[i], k));
+      }
+    }
+  }
+  EXPECT_GT(preemptions, 50);
+}
+
+TEST(Scheduler, AStopTokenCostsOneRowWhenPlanningAhead) {
+  Echo e(64, 2, 128, {32, 32});
+  Request r = make_request(random_tokens(10, 1), 20);
+  const Tokens text = echo(r, 0);
+  r.stop_ids = {text[4]};
+  e.scheduler.submit(r);
+  e.scheduler.submit(make_request(random_tokens(5, 2), 9));
+  for (int i = 0; i < 5; ++i) {
+    while (e.open.size() < 2) ASSERT_TRUE(e.plan());
+    e.collect();
+  }
+  EXPECT_EQ((e.ended.at({0, 0})), FinishReason::kStop);
+  EXPECT_FALSE(e.manager.active(0));  // its row in the open step still runs before the pages are reused
+  EXPECT_EQ(e.batch.size(), 2u);
+  EXPECT_EQ(e.dropped, 0);
+  e.collect();
+  EXPECT_EQ(e.dropped, 1);
+  while (!e.scheduler.idle()) {
+    (void)e.plan();
+    e.collect();
+  }
+  EXPECT_EQ((e.made[{0, 0}]), Tokens(text.begin(), text.begin() + 5));
+  EXPECT_EQ((e.made[{1, 0}].size()), 9u);
+  e.expect_drained();
+}
+
+// Whether the scheduler knows the last tokens varies from step to step. Sequences stop, fork, get
+// preempted and are replayed with a token still on its way.
+TEST(Scheduler, FuzzedRequestsPlannedAheadGenerateWhatTheyWouldAlone) {
+  std::int64_t preemptions = 0, forks = 0, dropped = 0, from_device = 0;
+  for (std::uint32_t seed = 0; seed < 60; ++seed) {
+    SCOPED_TRACE("seed " + std::to_string(seed));
+    std::mt19937 rng(seed + 1000);
+    const auto draw = [&](int lo, int hi) { return lo + int(rng() % std::uint32_t(hi - lo + 1)); };
+    const int slots = draw(1, 8), max_len = 120, blocks = draw(8, 20);
+    Echo e(blocks, slots, max_len, {draw(slots, slots + 40), draw(1, 32)});
+    std::vector<Request> requests;
+    while (requests.size() < 30 || !e.scheduler.idle()) {
+      while (requests.size() < 30 && draw(0, 2) == 0) {
+        Request r = make_request(random_tokens(draw(1, 60), rng()), draw(1, 60),
+                                 draw(0, 3) ? 1 : draw(1, std::min(slots, 3)));
+        if (draw(0, 2) == 0) {
+          const auto text = echo(r, draw(0, r.samples - 1));
+          r.stop_ids = {-1, text[rng() % text.size()]};
+        }
+        ASSERT_EQ(e.scheduler.submit(r), RequestId(requests.size()));
+        forks += r.samples - 1;
+        requests.push_back(std::move(r));
+      }
+      const bool planned = e.open.size() < 2 && draw(0, 3) && e.plan();
+      if (!e.open.empty() && (!planned || draw(0, 1))) e.collect();
+      if (::testing::Test::HasFailure()) return;
+    }
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      for (int k = 0; k < requests[i].samples; ++k) {
+        const auto want = echo(requests[i], k);
+        const auto& stop = requests[i].stop_ids;
+        const bool stopped = std::count(stop.begin(), stop.end(), want.back());
+        EXPECT_EQ((e.made[{i, k}]), want) << "request " << i << " sample " << k;
+        EXPECT_EQ((e.ended.at({i, k})), stopped ? FinishReason::kStop : FinishReason::kLength);
+      }
+    }
+    e.expect_drained();
+    preemptions += e.scheduler.num_preemptions();
+    dropped += e.dropped;
+    from_device += e.from_device;
+  }
+  EXPECT_GT(preemptions, 100);
+  EXPECT_GT(forks, 100);
+  EXPECT_GT(dropped, 100);
+  EXPECT_GT(from_device, 1000);
+}
+
 TEST(Scheduler, RejectsBadConfigurationsRequestsAndCallOrder) {
   CudaStream stream;
   PagedKVCacheManager manager({8, 4, 100});
@@ -374,15 +524,22 @@ TEST(Scheduler, RejectsBadConfigurationsRequestsAndCallOrder) {
   EXPECT_THROW(scheduler.finish({}), std::logic_error);
   scheduler.submit(make_request(Tokens(4), 2, 2));
   ASSERT_EQ(scheduler.next().samples.size(), 2u);
-  EXPECT_THROW((void)scheduler.next(), std::logic_error);
+  EXPECT_THROW((void)scheduler.next(), std::logic_error);  // forks before the forward ran
   EXPECT_THROW(scheduler.finish(Tokens{1}), std::invalid_argument);
-  EXPECT_THROW(scheduler.finish(Tokens{1, 2}), std::logic_error);  // forks before the forward ran
+  EXPECT_THROW(scheduler.finish(Tokens{1, 2}), std::logic_error);
 
   PagedKVCacheManager small({2, 1, 100});
   PagedKVPool small_pool(small, 1, 1, 8);
   Scheduler tight(small, small_pool, {8, 8}, s);
   EXPECT_THROW(tight.submit(make_request(Tokens(20), 14)), std::invalid_argument);
   EXPECT_NO_THROW(tight.submit(make_request(Tokens(20), 13)));  // 32 cached tokens
+
+  Echo e(8, 1, 64, {8, 8});
+  e.scheduler.submit(make_request(Tokens(4), 9));
+  ASSERT_TRUE(e.plan() && e.plan());
+  EXPECT_THROW((void)e.plan(), std::logic_error);  // two steps already wait for their tokens
+  e.collect();
+  EXPECT_TRUE(e.plan());
 }
 
 namespace {
@@ -390,6 +547,7 @@ namespace {
 struct Trace {
   Tokens tokens;
   Halfs logits;
+  std::vector<float> margins;
 };
 
 // Runs requests on a mini model. `choose` turns the logits of a sample into its next token, given
@@ -437,15 +595,6 @@ std::map<Key, Trace> serve(
   EXPECT_EQ(manager.num_free_blocks(), blocks);
   if (preemptions) *preemptions = scheduler.num_preemptions();
   return out;
-}
-
-std::int64_t ranked(const __half* logits, int rank) {
-  std::vector<int> order(kVocab);
-  for (int i = 0; i < kVocab; ++i) order[i] = i;
-  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-    return __half2float(logits[a]) > __half2float(logits[b]);
-  });
-  return order[rank];
 }
 
 std::vector<Request> mixed_requests(int count, int max_new, std::uint32_t seed) {
@@ -539,12 +688,15 @@ TEST(Scheduler, PreemptedRequestsMatchSingleRequests) {
 
 namespace {
 
-std::map<Key, Trace> drain(ServingEngine& engine, std::vector<int>* batches = nullptr) {
+std::map<Key, Trace> drain(ServingEngine& engine, std::vector<int>* batches = nullptr,
+                           bool greedy = false) {
   std::map<Key, Trace> out;
   while (!engine.idle()) {
     for (const auto& o : engine.step()) {
+      if (greedy) EXPECT_EQ(o.token, o.top2.top1_id);
       auto& trace = out[{o.request, o.index}];
       trace.tokens.push_back(o.token);
+      trace.margins.push_back(o.top2.margin);
       EXPECT_GE(o.top2.margin, 0);
     }
     if (batches) batches->push_back(engine.batch_tokens());
@@ -554,10 +706,47 @@ std::map<Key, Trace> drain(ServingEngine& engine, std::vector<int>* batches = nu
 
 }  // namespace
 
-TEST(ServingEngine, GreedyTextMatchesSingleRequests) {
-  const auto model = make_model({true, true, 64});
+// Planning ahead and replaying graphs change neither a token nor a logit when no batch is padded, not
+// even for requests that fork, sample, or are preempted and replayed.
+TEST(ServingEngine, OverlapAndGraphsChangeNothing) {
+  const auto model = make_model({true, true, 128});
+  const auto requests = mixed_requests(20, 40, 41);
+  for (const auto kv : {KVDType::FP16, KVDType::INT4_KIVI}) {
+    ServingEngine::Config config;
+    config.max_sequences = 12;
+    config.kv_blocks = 60;
+    config.kv = kv;
+    config.kv_window = kv == KVDType::FP16 ? 0 : 32;
+    config.batching = {40, 24};
+    std::map<Key, Trace> runs[3];
+    std::vector<int> batches[3];
+    for (const int run : {0, 1, 2}) {
+      config.overlap = run > 0;
+      config.graph_rows.reset();  // one per row count at this size
+      if (run < 2) config.graph_rows.emplace();
+      ServingEngine engine(model, config);
+      for (std::size_t i = 0; i < requests.size(); ++i)
+        engine.submit(requests[i], i % 3 ? SamplingParams{} : SamplingParams{1.2f, 40, 0.95f, i});
+      runs[run] = drain(engine, &batches[run]);
+      EXPECT_GT(engine.scheduler().num_preemptions(), 0);
+      EXPECT_EQ(engine.runner().num_queued() > 0, run > 0);
+      EXPECT_EQ(engine.runner().num_replayed() > 0, run == 2);
+    }
+    for (const int run : {1, 2}) {
+      EXPECT_EQ(batches[run], batches[0]);
+      ASSERT_EQ(runs[run].size(), runs[0].size());
+      for (const auto& [key, trace] : runs[0]) {
+        EXPECT_EQ(runs[run].at(key).tokens, trace.tokens) << key.first << " " << key.second;
+        EXPECT_EQ(runs[run].at(key).margins, trace.margins) << key.first << " " << key.second;
+      }
+    }
+  }
+}
+
+namespace {
+
+void check_engine_text(const TransformerModel& model, ServingEngine::Config config) {
   auto requests = mixed_requests(24, 40, 31);
-  ServingEngine::Config config;
   config.max_sequences = 16;
   config.kv_blocks = 16 * kMaxLen / 16;
   config.batching = {48, 24};
@@ -575,8 +764,9 @@ TEST(ServingEngine, GreedyTextMatchesSingleRequests) {
     engine.submit(r);
   }
   std::vector<int> batches;
-  const auto got = drain(engine, &batches);
+  const auto got = drain(engine, &batches, true);
   EXPECT_LE(*std::max_element(batches.begin(), batches.end()), 48);
+  EXPECT_GT(engine.runner().num_replayed(), 0);
   int same = 0;
   for (int i = 0; i < int(requests.size()); ++i) {
     const auto &a = got.at({i, 0}).tokens, &r = want[i].tokens;
@@ -592,6 +782,86 @@ TEST(ServingEngine, GreedyTextMatchesSingleRequests) {
     std::printf("request %d splits at token %zu, margin %.5f\n", i, at, top2.margin);
   }
   EXPECT_GE(same, 22);
+}
+
+}  // namespace
+
+TEST(ServingEngine, GreedyTextMatchesSingleRequests) {
+  const auto model = make_model({true, true, 64});
+  check_engine_text(model, {});
+  ServingEngine::Config padded;
+  padded.graph_rows = {5, 12, 16};
+  check_engine_text(model, padded);
+}
+
+// Requests that arrive while prompt chunks run would have to wait for a step queued behind them.
+TEST(ServingEngine, QueuesStepsOnlyBehindDecodes) {
+  const auto model = make_model({true, true, 64});
+  ServingEngine::Config config;
+  config.max_sequences = 2;
+  config.kv_blocks = 24;
+  config.batching = {24, 24};
+  ServingEngine engine(model, config);
+  engine.submit(make_request(random_tokens(100, 1), 10));
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_TRUE(engine.step().empty());
+    EXPECT_EQ(engine.batch_tokens(), 24);
+    EXPECT_EQ(engine.runner().in_flight(), 0);
+  }
+  EXPECT_EQ(engine.step().size(), 1u);  // the last four prompt tokens
+  EXPECT_EQ(engine.runner().num_queued(), 0);
+  EXPECT_EQ(engine.step().size(), 1u);
+  EXPECT_EQ(engine.runner().in_flight(), 1);
+  drain(engine);
+  EXPECT_EQ(engine.runner().num_queued(), 8);
+}
+
+// A failed step loses its tokens. Going on would hand those of the next step to the wrong sequences.
+TEST(ServingEngine, RefusesToGoOnAfterNonFiniteLogits) {
+  for (const int experts : {64, 16}) {
+    Spec spec{true, false, experts};
+    spec.nan_token = 77;
+    const auto model = make_model(spec);
+    for (const bool overlap : {false, true}) {
+      ServingEngine::Config config;
+      config.max_sequences = 2;
+      config.kv_blocks = 24;
+      config.batching = {24, 24};
+      config.overlap = overlap;
+      ServingEngine engine(model, config);
+      engine.submit(make_request({1, 2, 3, 4}, 30));
+      for (int i = 0; i < 5; ++i) EXPECT_EQ(engine.step().size(), 1u);
+      engine.submit(make_request({5, 77, 6}, 30));
+      const auto finish = [&] {
+        while (!engine.idle()) (void)engine.step();
+      };
+      EXPECT_THROW(finish(), std::runtime_error);
+      EXPECT_FALSE(engine.idle());
+      EXPECT_THROW((void)engine.step(), std::logic_error);
+      EXPECT_THROW((void)engine.step(), std::logic_error);
+    }
+  }
+}
+
+// The reference MoE reads its routing back in the middle of a forward. Such models run as before.
+TEST(ServingEngine, ServesModelsThatCannotBeCaptured) {
+  const auto model = make_model({true, false, 16});
+  ServingEngine::Config config;
+  config.max_sequences = 4;
+  config.kv_blocks = 48;
+  config.batching = {24, 24};
+  std::map<Key, Trace> runs[2];
+  for (const bool overlap : {false, true}) {
+    config.overlap = overlap;
+    ServingEngine engine(model, config);
+    for (int i = 0; i < 6; ++i) engine.submit(make_request(random_tokens(9 + 5 * i, i), 8));
+    runs[overlap] = drain(engine);
+    EXPECT_EQ(engine.runner().num_replayed() + engine.runner().num_queued(), 0);
+  }
+  for (const auto& [key, trace] : runs[0]) {
+    EXPECT_EQ(trace.tokens.size(), 8u);
+    EXPECT_EQ(trace.tokens, runs[1].at(key).tokens);
+  }
 }
 
 TEST(ServingEngine, SeededSamplesRepeatAndDifferWithinARequest) {

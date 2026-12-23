@@ -100,38 +100,19 @@ Top2Diagnostics compute_top2_f16(const __half* logits, int vocab_size) {
   return compute_top2_f32(logits_f32.data(), vocab_size);
 }
 
-Sampler::Sampler(SamplingParams params) : params_(params), rng_(params.seed) {
-  validate_sampling_params(params_);
-}
-
-void Sampler::reset_seed(std::uint64_t seed) {
-  params_.seed = seed;
-  rng_.seed(seed);
-}
-
-SampleResult Sampler::sample_f16(const __half* logits, int vocab_size) {
-  BARYTE_CHECK(vocab_size > 0, "Sampler::sample_f16 requires vocab_size > 0");
-  BARYTE_CHECK(logits != nullptr, "Sampler::sample_f16 received null logits pointer");
-
-  std::vector<float> logits_f32(static_cast<std::size_t>(vocab_size));
-  for (int i = 0; i < vocab_size; ++i) {
-    logits_f32[static_cast<std::size_t>(i)] = __half2float(logits[i]);
-  }
-  return sample_f32(logits_f32.data(), vocab_size);
-}
-
-SampleResult Sampler::sample_f32(const float* logits, int vocab_size) {
+SampleResult sample_token_f32(const float* logits, int vocab_size, const SamplingParams& params,
+                              double draw) {
   const Top2Diagnostics top2 = compute_top2_f32(logits, vocab_size);
 
   SampleResult result{};
   result.top2 = top2;
 
-  if (params_.temperature <= 0.0f) {
+  if (params.temperature <= 0.0f) {
     result.token_id = top2.top1_id;
     return result;
   }
 
-  const double inv_temp = 1.0 / static_cast<double>(params_.temperature);
+  const double inv_temp = 1.0 / static_cast<double>(params.temperature);
   const double max_raw = static_cast<double>(top2.top1_logit);
   std::vector<Candidate> candidates;
   candidates.reserve(static_cast<std::size_t>(vocab_size));
@@ -148,11 +129,11 @@ SampleResult Sampler::sample_f32(const float* logits, int vocab_size) {
   BARYTE_CHECK(!candidates.empty(), "Sampler has no finite candidates");
 
   const bool apply_top_k =
-      (params_.top_k > 0) && (static_cast<std::size_t>(params_.top_k) < candidates.size());
-  const bool apply_top_p = (params_.top_p < 1.0f);
+      (params.top_k > 0) && (static_cast<std::size_t>(params.top_k) < candidates.size());
+  const bool apply_top_p = (params.top_p < 1.0f);
 
   if (apply_top_k) {
-    const std::size_t k = static_cast<std::size_t>(params_.top_k);
+    const std::size_t k = static_cast<std::size_t>(params.top_k);
     std::partial_sort(candidates.begin(),
                       candidates.begin() + static_cast<std::ptrdiff_t>(k),
                       candidates.end(), candidate_better);
@@ -184,7 +165,7 @@ SampleResult Sampler::sample_f32(const float* logits, int vocab_size) {
   if (apply_top_p) {
     double cum_prob = 0.0;
     double prefix_weight = 0.0;
-    const double threshold = static_cast<double>(params_.top_p);
+    const double threshold = static_cast<double>(params.top_p);
     keep_count = 0;
     for (std::size_t i = 0; i < candidates.size(); ++i) {
       prefix_weight += weights[i];
@@ -197,8 +178,7 @@ SampleResult Sampler::sample_f32(const float* logits, int vocab_size) {
     kept_sum = prefix_weight;
   }
 
-  std::uniform_real_distribution<double> uni(0.0, 1.0);
-  const double target = uni(rng_) * kept_sum;
+  const double target = draw * kept_sum;
   double accum = 0.0;
   std::int32_t chosen = candidates[keep_count - 1].token_id;
   for (std::size_t i = 0; i < keep_count; ++i) {
@@ -211,6 +191,39 @@ SampleResult Sampler::sample_f32(const float* logits, int vocab_size) {
 
   result.token_id = chosen;
   return result;
+}
+
+SampleResult sample_token_f16(const __half* logits, int vocab_size, const SamplingParams& params,
+                              double draw) {
+  BARYTE_CHECK(vocab_size > 0, "sample_token_f16 requires vocab_size > 0");
+  BARYTE_CHECK(logits != nullptr, "sample_token_f16 received null logits pointer");
+
+  std::vector<float> logits_f32(static_cast<std::size_t>(vocab_size));
+  for (int i = 0; i < vocab_size; ++i) {
+    logits_f32[static_cast<std::size_t>(i)] = __half2float(logits[i]);
+  }
+  return sample_token_f32(logits_f32.data(), vocab_size, params, draw);
+}
+
+Sampler::Sampler(SamplingParams params) : params_(params), rng_(params.seed) {
+  validate_sampling_params(params_);
+}
+
+double Sampler::draw() {
+  return params_.temperature > 0.0f ? std::uniform_real_distribution<double>(0.0, 1.0)(rng_) : 0.0;
+}
+
+void Sampler::reset_seed(std::uint64_t seed) {
+  params_.seed = seed;
+  rng_.seed(seed);
+}
+
+SampleResult Sampler::sample_f32(const float* logits, int vocab_size) {
+  return sample_token_f32(logits, vocab_size, params_, draw());
+}
+
+SampleResult Sampler::sample_f16(const __half* logits, int vocab_size) {
+  return sample_token_f16(logits, vocab_size, params_, draw());
 }
 
 }  // namespace baryte

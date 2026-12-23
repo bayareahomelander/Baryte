@@ -35,6 +35,8 @@ struct Spec {
   int experts = 64;
   bool interleaved = false;
   bool packed_head = false;  // W4A16 lm_head
+  bool tied = false;         // lm_head shares the embeddings
+  int nan_token = -1;        // embedded as NaN, so it breaks whatever sequence it appears in
 };
 
 struct ExpertStack {
@@ -91,7 +93,8 @@ inline void write_checkpoint(const std::filesystem::path& dir, const Spec& spec)
       << ",\"num_attention_heads\":" << heads << ",\"num_key_value_heads\":" << kv_heads
       << ",\"num_experts\":" << spec.experts << ",\"num_experts_per_tok\":8"
       << ",\"rope_theta\":10000.0,\"max_position_embeddings\":" << kMaxLen
-      << ",\"tie_word_embeddings\":false,\"eos_token_id\":0,\"rms_norm_eps\":1e-6";
+      << ",\"tie_word_embeddings\":" << (spec.tied ? "true" : "false")
+      << ",\"eos_token_id\":0,\"rms_norm_eps\":1e-6";
   if (spec.grouped) {
     cfg << ",\"head_dim\":" << kHeadDim << ",\"intermediate_size\":" << kDense
         << ",\"moe_intermediate_size\":" << kMoeInter
@@ -129,15 +132,20 @@ inline void write_checkpoint(const std::filesystem::path& dir, const Spec& spec)
   // one. That leaves a wide top-8 margin, so rounding cannot reroute a token between runs.
   const int groups = spec.experts / 8;
   const Halfs centroids = make_random_halfs(groups * kHidden, 99, -1.0f, 1.0f);
-  const auto clustered = [&](const std::string& name, int rows, auto group, float pull, float noise) {
+  const auto clustered = [&](const std::string& name, int rows, auto group, float pull, float noise,
+                             int nan_row = -1) {
     Halfs data = make_random_halfs(rows * kHidden, seed++, -noise, noise);
     for (int i = 0; i < rows * kHidden; ++i) {
       const float c = __half2float(centroids[group(i / kHidden) * kHidden + i % kHidden]);
       data[i] = __float2half(__half2float(data[i]) + (c < 0 ? -pull : pull));
     }
+    if (nan_row >= 0)
+      std::fill_n(data.begin() + nan_row * kHidden, kHidden,
+                  __float2half(std::numeric_limits<float>::quiet_NaN()));
     sb.add_f16(name, {rows, kHidden}, data);
   };
-  clustered("model.embed_tokens.weight", kVocab, [&](int v) { return v % groups; }, 0.6f, 0.3f);
+  clustered("model.embed_tokens.weight", kVocab, [&](int v) { return v % groups; }, 0.6f, 0.3f,
+            spec.nan_token);
   const int q_norm = spec.grouped ? kHeadDim : heads * kHeadDim;
   for (int l = 0; l < layers; ++l) {
     const std::string p = "model.layers." + std::to_string(l) + ".";
@@ -174,7 +182,7 @@ inline void write_checkpoint(const std::filesystem::path& dir, const Spec& spec)
   }
   f16("model.norm.weight", {kHidden}, 0.95f, 1.05f);
   if (spec.packed_head) w4("lm_head", kVocab, kHidden);
-  else f16("lm_head.weight", {kVocab, kHidden}, -0.3f, 0.3f);
+  else if (!spec.tied) f16("lm_head.weight", {kVocab, kHidden}, -0.3f, 0.3f);
   sb.write_to(dir / "model.safetensors");
 }
 
@@ -209,6 +217,16 @@ inline std::vector<double> token_errors(const Halfs& actual, const Halfs& refere
 
 inline double worst(const std::vector<double>& errors) {
   return *std::max_element(errors.begin(), errors.end());
+}
+
+// The token with the rank-th largest logit, lower IDs first among equals.
+inline std::int64_t ranked(const __half* logits, int rank) {
+  std::vector<int> order(kVocab);
+  for (int i = 0; i < kVocab; ++i) order[i] = i;
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    return __half2float(logits[a]) > __half2float(logits[b]);
+  });
+  return order[rank];
 }
 
 constexpr PagedKVFormat kFp16{KVDType::FP16, 0, 24};

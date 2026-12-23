@@ -46,6 +46,7 @@ _LIBRARY_PATH = _resolve_library_path()
 torch.ops.load_library(str(_LIBRARY_PATH))
 
 from .quantized_kv import allocate_quantized_kv, quantized_attention, quantized_scatter
+from .select_token import select_tokens
 
 
 @torch.library.register_fake("baryte::vector_add")
@@ -1888,6 +1889,7 @@ __all__ = [
     "rmsnorm",
     "rope",
     "rope_with_tables",
+    "select_tokens",
     "swiglu",
     "swiglu_fused",
     "vector_add",

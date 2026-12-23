@@ -5,7 +5,10 @@
 //            at a time, so this fits wherever the model itself does.
 //   greedy   whole-model logits and greedy tokens against the contiguous path
 //   ragged   mixed prefill chunks and decodes against each sequence run alone
-//   serve    concurrent requests under the scheduler against each request run alone
+//   graph    decode steps replayed from CUDA graphs against the same padded batches launched kernel by
+//            kernel, which must agree bit for bit, and against the batches without padding
+//   serve    concurrent requests under the scheduler against each request run alone, and the serving
+//            engine with graphs and overlap against itself without them
 //   quality  a quantized KV format against FP16 KV over a token stream, in fixed blocks
 //   free     greedy generation on a quantized format, scored against FP16 KV on the same tokens
 //
@@ -25,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +45,8 @@
 #include "kernels/elementwise/embedding.h"
 #include "kernels/linear/cublas_gemm.h"
 #include "runtime/loader/tensor_convert.h"
+#include "runtime/model/sampler.h"
+#include "runtime/model/step_runner.h"
 #include "runtime/model/transformer_model.h"
 #include "runtime/scheduler/serving_engine.h"
 
@@ -257,6 +264,7 @@ struct Args {
   PagedKVFormat format{KVDType::INT4_KIVI, 128, 512};
   int prefill = 128, decode = 16, block = 8192, blocks = 0, chunk = 512, sequences = 8;
   int slots = 24, kv_percent = 100, budget = 0;
+  std::vector<int> graph_rows;  // the runtime's own choice if empty
 };
 
 KVDType parse_format(const std::string& s) {
@@ -599,22 +607,146 @@ int run_greedy(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
   return ok ? 0 : 1;
 }
 
+// For every row count with a graph: a full batch, and one with as many fillers as it can get.
+int run_graph(const Args& a, cudaStream_t stream) {
+  const auto model = TransformerModel::load_from_dir(a.model_dir, stream, true);
+  BARYTE_CHECK(model.uses_fused_moe(), "The checkpoint's forward cannot be captured");
+  const int vocab = model.config().vocab_size;
+  const auto row_bytes = std::size_t(vocab) * sizeof(__half);
+  const Tokens text = read_tokens(a.tokens);
+  auto format = a.format;
+  format.max_chunk = a.chunk;
+  const auto sizes = a.graph_rows.empty() ? StepRunner::default_graph_rows(a.slots) : a.graph_rows;
+
+  using Halfs = std::vector<__half>;
+  Scorer score(stream);
+  DeviceBuffer expected(std::size_t(sizes.back()) * row_bytes);
+  Parity parity, control;
+  bool same = true;
+  int compared = 0, selected = 0, selected_wrong = 0, not_best = 0, texts = 0;
+  std::string cases;
+  const auto run_case = [&](int size, int live) {
+    const int first_text = texts;  // no two cases score the same tokens
+    texts += live;
+    const int longest = a.prefill + a.decode;
+    PagedKVCacheManager manager({live * ((longest + 15) / 16), size, longest});
+    PagedKVPool pool(manager, model.num_layers(), int(model.config().num_key_value_heads),
+                     std::max(size, 4 * a.chunk), format);
+    for (int i = 0; i < live; ++i) BARYTE_CHECK(manager.allocate(i), "allocate failed");
+    // Prompts of half to full length from different places. Decoding goes on with the text itself.
+    const auto prompt = [&](int i) { return a.prefill / 2 + 37 * i % (a.prefill - a.prefill / 2 + 1); };
+    const auto token = [&](int i, int at) {
+      return text[(std::size_t(first_text + i) * 2003 + at) % text.size()];
+    };
+    StepRunner without_graphs(model, pool, stream, {});  // runs every prompt, so that all start alike
+    const auto run = [&](StepRunner& runner, int chunk, const auto& sink) {
+      std::vector<Row> rows;
+      Tokens ids;
+      std::vector<kernels::TokenRule> rules;
+      const auto enqueue = [&](StepRunner& by) {
+        for (const Row r : rows) {
+          for (int k = 0; k < r.new_tokens; ++k) ids.push_back(token(r.sequence, manager.seq_len(r.sequence) + k));
+          BARYTE_CHECK(pool.append(r.sequence, r.new_tokens, stream), "Out of KV blocks");
+        }
+        by.enqueue(rows, ids, rules);
+        ids.clear();
+        return by.wait();
+      };
+      for (int i = 0; i < live; ++i) manager.preempt(i);
+      for (int first = 0; first < live; first += 4) {
+        while (true) {
+          rows.clear();
+          for (int i = first; i < std::min(live, first + 4); ++i)
+            if (const int n = std::min(chunk, prompt(i) - manager.seq_len(i)); n > 0) rows.push_back({i, n});
+          if (rows.empty()) break;
+          (void)enqueue(without_graphs);
+        }
+      }
+      std::mt19937_64 draws(7);
+      for (int t = 0; t < a.decode; ++t) {
+        rows.clear();
+        rules.clear();
+        for (int j = 0; j < live; ++j) {
+          rows.push_back({(j + t) % live, 1});
+          kernels::TokenRule rule{j, -1, 0.7f + 0.1f * float(t % 6), t % 3 ? 0 : 40, t % 2 ? 1.0f : 0.95f};
+          rule.draw = std::uniform_real_distribution<double>()(draws);
+          rules.push_back(rule);
+        }
+        const auto result = enqueue(runner);
+        sink(t, runner.logits(), result.selected, rules);
+      }
+    };
+    const auto read = [&](const __half* logits, int rows) {
+      Halfs out(std::size_t(rows) * vocab);
+      BARYTE_CUDA_CHECK(cudaMemcpyAsync(out.data(), logits, rows * row_bytes, cudaMemcpyDeviceToHost, stream));
+      BARYTE_CUDA_CHECK(cudaStreamSynchronize(stream));
+      return out;
+    };
+    const auto judge = [&](Parity& into, const Halfs& want, const __half* logits) {
+      BARYTE_CUDA_CHECK(cudaMemcpyAsync(expected.data(), want.data(), live * row_bytes,
+                                        cudaMemcpyHostToDevice, stream));
+      into.add(score(logits, expected.data_as<__half>(), live, vocab));
+    };
+    std::vector<Halfs> plain, padded;
+    run(without_graphs, a.chunk,
+        [&](int, const __half* logits, auto&&...) { plain.push_back(read(logits, live)); });
+    StepRunner eager(model, pool, stream, {{size}, false}), replayed(model, pool, stream, {{size}});
+    run(eager, a.chunk, [&](int, const __half* logits, auto&&...) { padded.push_back(read(logits, size)); });
+    bool ok = true;
+    run(replayed, a.chunk, [&](int t, const __half* logits, const auto& tokens, const auto& rules) {
+      const Halfs got = read(logits, size);
+      ok &= !std::memcmp(got.data(), padded[t].data(), size * row_bytes);
+      if (live == size) ok &= !std::memcmp(got.data(), plain[t].data(), size * row_bytes);
+      else judge(parity, plain[t], logits);
+      compared += size;
+      for (int r = 0; r < std::min(live, 2); ++r, ++selected) {  // sorting on the host is slow
+        const __half* row = got.data() + std::size_t(r) * vocab;
+        const auto& rule = rules[r];
+        const auto want = sample_token_f16(row, vocab, {rule.temperature, rule.top_k, rule.top_p}, rule.draw);
+        selected_wrong += want.token_id != tokens[r].token || want.top2.top1_id != tokens[r].top_ids[0] ||
+                          want.top2.top2_id != tokens[r].top_ids[1];
+        not_best += want.token_id != want.top2.top1_id;
+      }
+    });
+    if (live < size)
+      run(without_graphs, std::max(1, a.chunk / 4),
+          [&](int t, const __half* logits, auto&&...) { judge(control, plain[t], logits); });
+    same &= ok;
+    cases += (cases.empty() ? "[" : ",[") + std::to_string(size) + "," + std::to_string(live) + "," +
+             (ok ? "true]" : "false]");
+    std::fprintf(stderr, "%d rows, %d live: %s\n", size, live, ok ? "identical" : "DIFFERENT");
+  };
+  for (std::size_t i = 0; i < sizes.size(); ++i) {
+    run_case(sizes[i], sizes[i]);
+    if (const int least = i ? sizes[i - 1] + 1 : 1; least < sizes[i]) run_case(sizes[i], least);
+  }
+  const bool ok = same && !selected_wrong && (parity.errors.empty() || parity.within(control));
+  std::printf("{\"mode\":\"graph\",\"ok\":%s,\"dtype\":%d,\"window\":%d,\"decode\":%d,"
+              "\"replay_identical\":%s,\"rows_compared\":%d,\"rows_live_identical\":[%s],\n"
+              "  \"selected_tokens\":%d,\"different_from_host\":%d,\"not_the_best\":%d,\n"
+              "  \"padded_vs_unpadded\":%s,\n  \"control\":%s}\n",
+              ok ? "true" : "false", int(format.dtype), format.window, a.decode, same ? "true" : "false",
+              compared, cases.c_str(), selected, selected_wrong, not_best,
+              parity.errors.empty() ? "null" : parity.logits_json().c_str(),
+              control.errors.empty() ? "null" : control.logits_json().c_str());
+  return ok ? 0 : 1;
+}
+
 // A scheduler with its own pool, driven step by step.
 struct Service {
   PagedKVCacheManager manager;
   PagedKVPool pool;
   Scheduler scheduler;
-  const TransformerModel& model;
-  cudaStream_t stream;
-  cublasHandle_t blas;
+  StepRunner runner;
   int peak = 0, mixed = 0, largest = 0, steps = 0;
 
   Service(const TransformerModel& m, PagedKVFormat f, PagedKVCacheManager::Config cache,
-          Scheduler::Config batching, cudaStream_t s, cublasHandle_t b)
+          Scheduler::Config batching, cudaStream_t s, std::vector<int> graph_rows)
       : manager(cache),
         pool(manager, m.num_layers(), int(m.config().num_key_value_heads),
              batching.max_batched_tokens, sized(f, batching.max_chunk)),
-        scheduler(manager, pool, batching, s), model(m), stream(s), blas(b) {}
+        scheduler(manager, pool, batching, s),
+        runner(m, pool, s, {std::move(graph_rows)}) {}
 
   static PagedKVFormat sized(PagedKVFormat f, int chunk) {
     f.max_chunk = chunk;
@@ -623,26 +755,23 @@ struct Service {
 
   // Runs until idle. `next` sees each step that samples, with its logits, and returns the tokens.
   template <typename Next>
-  void drain(TransformerModelWorkspace& ws, const Next& next) {
+  void drain(const Next& next) {
     while (!scheduler.idle()) {
       const auto step = scheduler.next();
       ++steps;
-      pool.wait_upload();
-      BARYTE_CHECK(pool.try_upload(step.rows, stream, step.token_ids), "Upload still in flight");
-      auto ctx = AttentionContext::from_paged_kv(pool);
-      const __half* logits = model.forward_logits(ForwardBatch::from_paged(pool), ctx, blas, ws, true,
-                                                  nullptr, stream);
+      runner.enqueue(step.rows, step.token_ids, {});
+      (void)runner.wait();
       peak = std::max(peak, scheduler.num_running());
-      largest = std::max(largest, pool.tokens());
+      largest = std::max(largest, int(step.token_ids.size()));
       const auto decodes = std::count_if(step.rows.begin(), step.rows.end(),
                                          [](const Row& r) { return r.new_tokens == 1; });
       mixed += decodes && decodes < std::ptrdiff_t(step.rows.size());
-      scheduler.finish(step.samples.empty() ? Tokens{} : next(step, logits));
+      scheduler.finish(step.samples.empty() ? Tokens{} : next(step, runner.logits()));
     }
   }
 };
 
-int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
+int run_serve(const Args& a, cudaStream_t stream) {
   const auto model = TransformerModel::load_from_dir(a.model_dir, stream, true);
   const int vocab = model.config().vocab_size, n = a.sequences;
   const Tokens text = read_tokens(a.tokens);
@@ -683,7 +812,6 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
   std::map<std::pair<RequestId, int>, Reference> want;
   const auto row_bytes = std::size_t(vocab) * sizeof(__half);
   DeviceBuffer expected(std::size_t(a.slots) * row_bytes);
-  TransformerModelWorkspace ws;
   Scorer score(stream);
   Parity control, parity, replayed;
   // Median error of each sample. A single corrupt sequence shows here even if the pooled numbers hide it.
@@ -698,14 +826,13 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
                                       row_bytes, cudaMemcpyHostToDevice, stream));
   };
   for (const int chunk : {a.chunk, a.chunk / 4}) {
-    Service lone(model, a.format, {(longest + 15) / 16, 1, longest}, {chunk, chunk}, stream, blas);
-    model.reserve_paged(lone.pool, ws);
+    Service lone(model, a.format, {(longest + 15) / 16, 1, longest}, {chunk, chunk}, stream, {});
     for (int i = 0; i < n; ++i) {
       for (int k = 0; k < requests[i].samples; ++k) {
         auto& ref = want[{i, k}];
         lone.scheduler.submit({requests[i].prompt, a.decode, 1, {}});
         std::size_t t = 0;
-        lone.drain(ws, [&](const Scheduler::Step&, const __half* logits) -> Tokens {
+        lone.drain([&](const Scheduler::Step&, const __half* logits) -> Tokens {
           if (chunk != a.chunk) {
             // Samples of one request share the prompt's logits. Count them once.
             if (t || !k) {
@@ -732,11 +859,12 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
     }
   }
 
+  const auto graph_rows =
+      a.graph_rows.empty() ? StepRunner::default_graph_rows(a.slots) : a.graph_rows;
   std::int64_t preemptions = 0;
   int peak = 0, mixed = 0, largest = 0;
   {
-    Service all(model, a.format, {blocks, a.slots, longest}, batching, stream, blas);
-    model.reserve_paged(all.pool, ws);
+    Service all(model, a.format, {blocks, a.slots, longest}, batching, stream, graph_rows);
     for (const auto& r : requests) all.scheduler.submit(r);
     struct Progress {
       std::size_t made = 0;
@@ -744,7 +872,7 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
       bool replayed = false;
     };
     std::map<std::pair<RequestId, int>, Progress> progress;
-    all.drain(ws, [&](const Scheduler::Step& step, const __half* logits) {
+    all.drain([&](const Scheduler::Step& step, const __half* logits) {
       Tokens next;
       std::vector<std::pair<RequestId, int>> owner;  // of each sampled row
       for (const auto& s : step.samples) {
@@ -773,18 +901,38 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
     BARYTE_CHECK(all.manager.num_free_blocks() == blocks, "KV blocks leaked");
   }
 
+  ServingEngine::Config config;
+  config.max_sequences = a.slots;
+  config.max_seq_len = longest;
+  config.kv_blocks = blocks;
+  config.kv = a.format.dtype;
+  config.kv_window = a.format.window;
+  config.batching = batching;
+
+  // With a graph for every row count, graphs and overlap change no batch and so no token. Half of these
+  // requests sample.
+  int texts = 0, texts_changed = 0;
+  {
+    std::map<std::pair<RequestId, int>, Tokens> made[2];
+    for (const bool fast : {false, true}) {
+      config.overlap = fast;
+      config.graph_rows.emplace();
+      for (int r = 1; fast && r <= a.slots; ++r) config.graph_rows->push_back(r);
+      ServingEngine engine(model, config);
+      for (int i = 0; i < n; ++i)
+        engine.submit(requests[i], i % 2 ? SamplingParams{0.8f, 40, 0.95f, std::uint64_t(i)} : SamplingParams{});
+      while (!engine.idle())
+        for (const auto& o : engine.step()) made[fast][{o.request, o.index}].push_back(o.token);
+    }
+    for (const auto& [key, tokens] : made[0]) ++texts, texts_changed += tokens != made[1][key];
+  }
+
   // The same requests end to end, each following its own tokens. A text may only split where a flip
   // could have happened, and splits are held to the same counts as flips.
   int same = 0, split_beyond = 0;
   std::string splits;
   {
-    ServingEngine::Config config;
-    config.max_sequences = a.slots;
-    config.max_seq_len = longest;
-    config.kv_blocks = blocks;
-    config.kv = a.format.dtype;
-    config.kv_window = a.format.window;
-    config.batching = batching;
+    config.graph_rows = graph_rows;
     ServingEngine engine(model, config);
     for (auto r : requests) {
       r.samples = 1;
@@ -817,7 +965,7 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
   const bool replays_ok =
       quantile(replayed.errors, 0.5) <= 2 * quantile(control.errors, 0.5);
   const bool ok = parity.within(control) && replays_ok && mixed && n - same <= 2 * control.flips &&
-                  split_beyond <= 2 * control.beyond &&
+                  split_beyond <= 2 * control.beyond && texts == samples && !texts_changed &&
                   (a.kv_percent >= 100 ? peak >= std::min(a.slots, samples) : !replayed.errors.empty());
   std::printf("{\"mode\":\"serve\",\"ok\":%s,\"dtype\":%d,\"window\":%d,\"fused_moe\":%s,\"requests\":%d,"
               "\"samples\":%d,\"slots\":%d,\"prompts\":[%d,%d],\"budget\":%d,\"chunk\":%d,\"largest_step\":%d,"
@@ -825,6 +973,7 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
               "  \"concurrent_vs_alone\":%s,\n  \"control\":%s,\n"
               "  \"after_replay\":%s,\n"
               "  \"worst_sample_p50\":{\"concurrent\":%s,\"control\":%s},\n"
+              "  \"texts\":%d,\"changed_by_graphs_and_overlap\":%d,\n"
               "  \"free_running_identical\":%d,\"splits_beyond_bound\":%d,"
               "\"splits_request_token_gap\":[%s]}\n",
               ok ? "true" : "false", int(a.format.dtype), a.format.window,
@@ -833,8 +982,8 @@ int run_serve(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
               largest, blocks, peak, mixed, static_cast<long long>(preemptions),
               parity.logits_json().c_str(), control.logits_json().c_str(),
               replayed.errors.empty() ? "null" : replayed.logits_json().c_str(),
-              number(worst_sample(errors)).c_str(), number(worst_sample(control_errors)).c_str(), same,
-              split_beyond, splits.c_str());
+              number(worst_sample(errors)).c_str(), number(worst_sample(control_errors)).c_str(), texts,
+              texts_changed, same, split_beyond, splits.c_str());
   return ok ? 0 : 1;
 }
 
@@ -969,11 +1118,12 @@ int run_free(const Args& a, cudaStream_t stream, cublasHandle_t blas) {
 
 int main(int argc, char** argv) {
   const char* usage =
-      "Usage: baryte_verify_paged --mode layers|greedy|ragged|serve|quality|free --model-dir <dir>\n"
+      "Usage: baryte_verify_paged --mode layers|greedy|ragged|graph|serve|quality|free\n"
+      "       --model-dir <dir>\n"
       "       --tokens <raw int32 file> [--kv fp16|int8|int4|kivi] [--window <int>]\n"
       "       [--prefill <int>] [--decode <int>] [--chunk <int>] [--sequences <int>]\n"
       "       [--block <int>] [--blocks <int>] [--slots <int>] [--kv-percent <int>]\n"
-      "       [--budget <int>]\n";
+      "       [--budget <int>] [--graph-rows <int,int,...>]\n";
   try {
     Args a;
     bool windowed = false;
@@ -990,6 +1140,10 @@ int main(int argc, char** argv) {
       else if (flag == "--model-dir") a.model_dir = value;
       else if (flag == "--tokens") a.tokens = value;
       else if (flag == "--kv") a.format.dtype = parse_format(value);
+      else if (flag == "--graph-rows") {
+        std::stringstream in(value);
+        for (std::string item; std::getline(in, item, ',');) a.graph_rows.push_back(std::stoi(item));
+      }
       else if (ints.count(flag)) *ints.at(flag) = std::stoi(value);
       else BARYTE_CHECK(false, "Unknown flag: " + flag + "\n" + usage);
       windowed |= flag == "--window";
@@ -1003,7 +1157,8 @@ int main(int argc, char** argv) {
     if (a.mode == "layers") return run_layers(a, stream.get(), blas.get());
     if (a.mode == "greedy") return run_greedy(a, stream.get(), blas.get());
     if (a.mode == "ragged") return run_ragged(a, stream.get(), blas.get());
-    if (a.mode == "serve") return run_serve(a, stream.get(), blas.get());
+    if (a.mode == "graph") return run_graph(a, stream.get());
+    if (a.mode == "serve") return run_serve(a, stream.get());
     if (a.mode == "quality") return run_quality(a, stream.get(), blas.get());
     if (a.mode == "free") return run_free(a, stream.get(), blas.get());
     BARYTE_CHECK(false, "Unknown mode: " + a.mode);

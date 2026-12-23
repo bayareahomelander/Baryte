@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -42,6 +43,11 @@ struct PagedKVFormat {
 // fork() throws between a parent's append() and its commit(). If a step fails
 // after append(), preempt its rows: their new tokens have no K/V.
 //
+// Uploads go through two pinned buffers in turn, so one step can be uploaded
+// while the one before it still runs. A row may continue from a token that
+// only the device knows: newest_tokens() holds one per sequence slot, written
+// by token selection and read by rows uploaded with kNewest.
+//
 // The manager must outlive the pool. Serialize on one stream, including
 // copies, uploads, graph launches and reuse of released blocks.
 class PagedKVPool {
@@ -50,6 +56,7 @@ class PagedKVPool {
     int sequence;
     int new_tokens;  // writable suffix in this step, flattened in batch order
   };
+  static constexpr std::int64_t kNewest = -1;
 
   PagedKVPool(PagedKVCacheManager& manager, int layers, int kv_heads, int max_tokens,
               PagedKVFormat format = {});
@@ -82,18 +89,24 @@ class PagedKVPool {
   void copy_prefix(PagedKVCacheManager::BlockCopy copy, cudaStream_t stream);
 
   // Outside graph capture, before replay. Returns false without writing if
-  // the previous H2D transfer still owns the pinned scratch. Invalid batches
+  // the last two H2D transfers still own the pinned buffers. Invalid batches
   // throw before any upload. The device pointers stay fixed across replays.
-  // Token IDs are optional, one per new token in batch order.
+  // Token IDs are optional, one per new token in batch order. A row with one
+  // new token may pass kNewest.
+  //
+  // Filler rows bring the batch up to `pad_to` rows. Each holds one token
+  // without a page, so it writes no K/V and gets NaN logits.
   [[nodiscard]] bool try_upload(std::span<const Row> batch, cudaStream_t stream,
-                                std::span<const std::int64_t> token_ids = {});
-  // Waits until the previous transfer is done, after which try_upload() cannot return false.
-  void wait_upload() const { uploaded_.synchronize(); }
+                                std::span<const std::int64_t> token_ids = {}, int pad_to = 0);
+  // Waits until a pinned buffer is free, after which try_upload() cannot return false.
+  void wait_upload() const { staging_[1 - current_].uploaded.synchronize(); }
+  // Replaces every kNewest of the last upload. Part of the forward, and captured with it.
+  void resolve_token_ids(cudaStream_t stream);
   // Every layer of the uploaded step has been enqueued. TransformerModel calls
   // this, code that runs layers or kernels itself has to.
   void commit();
 
-  // Shape of the last upload.
+  // Shape of the last upload, fillers included.
   [[nodiscard]] int rows() const noexcept { return rows_; }
   [[nodiscard]] int tokens() const noexcept { return tokens_; }
   [[nodiscard]] int min_new_tokens() const noexcept { return min_new_; }
@@ -116,7 +129,7 @@ class PagedKVPool {
     return view<std::int32_t>(at_.offsets);  // [rows + 1]
   }
   [[nodiscard]] const std::int32_t* ring_rows() const noexcept {
-    return view<std::int32_t>(at_.rings);  // [rows]
+    return view<std::int32_t>(at_.rings);  // [rows], the sequence slot of each
   }
   [[nodiscard]] const std::int64_t* positions() const noexcept {
     return view<std::int64_t>(at_.positions);  // [tokens]
@@ -125,6 +138,9 @@ class PagedKVPool {
     return batch_.data_as<std::int64_t>();  // [max_tokens]
   }
   [[nodiscard]] const std::int64_t* token_ids() const noexcept { return view<std::int64_t>(0); }
+  [[nodiscard]] std::int32_t* newest_tokens() noexcept {
+    return newest_.data_as<std::int32_t>();  // [max_rows()], by sequence slot
+  }
 
  private:
   // Byte offsets of each array in the batch buffer. Token IDs come first and
@@ -150,15 +166,21 @@ class PagedKVPool {
   std::size_t block_bytes_{0};  // one page in one plane, or one quantized page of all heads
   std::size_t ring_stride_{0};  // one ring in one layer
   Layout at_{};
+  int live_{0};  // rows without the fillers
   int rows_{0};
   int tokens_{0};
   int min_new_{0};
   int max_new_{0};
   int max_len_{0};
   bool has_ids_{false};
-  DeviceBuffer storage_, rings_, batch_;
-  PinnedBuffer staging_;
-  CudaEvent uploaded_{cudaEventDisableTiming};
+  bool has_newest_{false};
+  DeviceBuffer storage_, rings_, batch_, newest_;
+  struct Staging {
+    PinnedBuffer data;
+    CudaEvent uploaded{cudaEventDisableTiming};
+  };
+  std::array<Staging, 2> staging_;
+  int current_{0};  // holds the last upload
   std::vector<unsigned char> seen_;
   std::vector<int> unwritten_;  // first appended token of each slot not yet committed, or -1
 };

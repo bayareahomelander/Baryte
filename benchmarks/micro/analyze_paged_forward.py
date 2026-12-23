@@ -8,6 +8,9 @@ Example, on a real W4A16 checkpoint with a raw int32 token file:
         --model-dir <dir> --tokens <file>
     python benchmarks/micro/analyze_paged_forward.py paged.sqlite
 
+Add --replay 1 to trace the same forward from a CUDA graph, and --cuda-graph-trace=node to see its
+kernels. They all belong to one launch call then.
+
 The capture holds several forwards back to back. Everything up to the last kernel launch belongs to
 them. Prints one JSON object and fails if the host waited or any memory was copied. Use
 --allow-sync to only report, for the contiguous reference.
@@ -34,14 +37,16 @@ def analyze(db: sqlite3.Connection, allow_sync: bool = False) -> dict:
     ).fetchall()
     launched = {corr for _, _, corr in kernels}
     calls = db.execute(
-        "SELECT s.value, r.start, r.correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME r "
+        "SELECT s.value, r.start, r.end, r.correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME r "
         "JOIN StringIds s ON r.nameId = s.id"
     ).fetchall()
-    launches = [start for _, start, corr in calls if corr in launched]
-    if len(launches) != len(kernels) or len(kernels) % FORWARDS and not allow_sync:
-        raise ValueError(f"Found {len(launches)} launch calls for {len(kernels)} kernels")
-    last = max(launches)
-    inside = [name for name, start, corr in calls if start < last and corr not in launched]
+    launches = [(start, end) for _, start, end, corr in calls if corr in launched]
+    if len(launches) != len(launched):
+        raise ValueError(f"Found {len(launches)} launch calls, but kernels from {len(launched)}")
+    if (len(kernels) % FORWARDS or len(launches) % FORWARDS) and not allow_sync:
+        raise ValueError(f"{len(kernels)} kernels from {len(launches)} calls are not {FORWARDS} forwards")
+    last = max(launches)[0]
+    inside = [name for name, start, _, corr in calls if start < last and corr not in launched]
     waits = [name for name in inside if "Synchronize" in name or "Wait" in name]
     copies = {}
     if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
@@ -55,6 +60,8 @@ def analyze(db: sqlite3.Connection, allow_sync: bool = False) -> dict:
     return {
         "forwards": FORWARDS,
         "kernels_per_forward": len(kernels) / FORWARDS,
+        "launch_calls_per_forward": len(launches) / FORWARDS,
+        "launch_us_per_forward": sum(end - start for start, end in launches) / FORWARDS / 1e3,
         "host_waits": len(waits),
         "copies": copies,
         "device_allocations": len(allocations),

@@ -114,6 +114,7 @@ add_library(baryte_kernels STATIC
   csrc/kernels/elementwise/swiglu.cu
   csrc/kernels/elementwise/embedding.cu
   csrc/kernels/linear/cublas_gemm.cu
+  csrc/kernels/sampling/select_token.cu
   csrc/kernels/w4a16/w4a16_ref.cu
   csrc/kernels/w4a16/w4a16_gemv.cu
   csrc/kernels/w4a16/w4a16_gemm.cu
@@ -149,6 +150,7 @@ target_link_libraries(baryte_runtime_kv_cache
 
 add_library(baryte_runtime_model STATIC
   csrc/runtime/model/sampler.cpp
+  csrc/runtime/model/step_runner.cpp
   csrc/runtime/model/telemetry.cu
   csrc/runtime/model/transformer_layer.cu
   csrc/runtime/model/transformer_model.cu
@@ -246,6 +248,7 @@ if(BARYTE_BUILD_PYTHON_OPS)
   add_library(baryte_ops_ext SHARED
     python/baryte_ops/csrc/ops.cpp
     python/baryte_ops/csrc/quantized_kv.cpp
+    python/baryte_ops/csrc/select_token.cpp
   )
   set_target_properties(baryte_ops_ext PROPERTIES
     OUTPUT_NAME "_baryte_ops"
@@ -323,6 +326,9 @@ if(BARYTE_BUILD_BENCHMARKS)
 
   add_executable(baryte_bench_chunked_prefill benchmarks/serving/bench_chunked_prefill.cu)
   target_link_libraries(baryte_bench_chunked_prefill PRIVATE baryte_bench_core baryte_runtime_scheduler)
+
+  add_executable(baryte_bench_decode_steps benchmarks/serving/bench_decode_steps.cu)
+  target_link_libraries(baryte_bench_decode_steps PRIVATE baryte_bench_core baryte_runtime_scheduler)
 
   add_executable(baryte_bench_moe_router benchmarks/micro/bench_moe_router.cu)
   target_link_libraries(baryte_bench_moe_router PRIVATE baryte_bench_core baryte_kernels)
@@ -473,9 +479,17 @@ if(BARYTE_BUILD_TESTS)
   )
   gtest_discover_tests(baryte_transformer_model_tests)
 
+  add_executable(baryte_select_token_tests tests/cpp/select_token_test.cu)
+  target_link_libraries(baryte_select_token_tests PRIVATE baryte_runtime_model GTest::gtest_main)
+  gtest_discover_tests(baryte_select_token_tests)
+
   add_executable(baryte_paged_forward_tests tests/cpp/paged_forward_test.cu)
   target_link_libraries(baryte_paged_forward_tests PRIVATE baryte_runtime_model GTest::gtest_main)
   gtest_discover_tests(baryte_paged_forward_tests)
+
+  add_executable(baryte_step_runner_tests tests/cpp/step_runner_test.cu)
+  target_link_libraries(baryte_step_runner_tests PRIVATE baryte_runtime_model GTest::gtest_main)
+  gtest_discover_tests(baryte_step_runner_tests)
 
   add_executable(baryte_scheduler_tests tests/cpp/scheduler_test.cu)
   target_link_libraries(baryte_scheduler_tests PRIVATE baryte_runtime_scheduler GTest::gtest_main)
