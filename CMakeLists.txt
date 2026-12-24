@@ -114,6 +114,7 @@ add_library(baryte_kernels STATIC
   csrc/kernels/elementwise/swiglu.cu
   csrc/kernels/elementwise/embedding.cu
   csrc/kernels/linear/cublas_gemm.cu
+  csrc/kernels/linear/output_projection.cu
   csrc/kernels/sampling/select_token.cu
   csrc/kernels/w4a16/w4a16_ref.cu
   csrc/kernels/w4a16/w4a16_gemv.cu
@@ -247,6 +248,7 @@ if(BARYTE_BUILD_PYTHON_OPS)
 
   add_library(baryte_ops_ext SHARED
     python/baryte_ops/csrc/ops.cpp
+    python/baryte_ops/csrc/output_projection.cpp
     python/baryte_ops/csrc/quantized_kv.cpp
     python/baryte_ops/csrc/select_token.cpp
   )
@@ -317,6 +319,9 @@ if(BARYTE_BUILD_BENCHMARKS)
 
   add_executable(baryte_bench_quantized_kv benchmarks/micro/bench_quantized_kv.cu)
   target_link_libraries(baryte_bench_quantized_kv PRIVATE baryte_bench_core baryte_kernels)
+
+  add_executable(baryte_bench_output_projection benchmarks/micro/bench_output_projection.cu)
+  target_link_libraries(baryte_bench_output_projection PRIVATE baryte_bench_core baryte_kernels)
 
   add_executable(baryte_bench_paged_attention benchmarks/micro/bench_paged_attention.cu)
   target_link_libraries(baryte_bench_paged_attention PRIVATE baryte_bench_core baryte_kernels)
@@ -398,6 +403,10 @@ if(BARYTE_BUILD_TESTS)
       GTest::gtest_main
   )
   gtest_discover_tests(baryte_dense_kernels_tests)
+
+  add_executable(baryte_output_projection_tests tests/cpp/output_projection_test.cu)
+  target_link_libraries(baryte_output_projection_tests PRIVATE baryte_kernels GTest::gtest_main)
+  gtest_discover_tests(baryte_output_projection_tests)
 
   add_executable(baryte_loader_tests
     tests/cpp/loader_test.cpp

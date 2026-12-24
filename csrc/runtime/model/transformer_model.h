@@ -143,6 +143,9 @@ class TransformerModel {
    *
    * Returns one logit row per sequence in batch order, or one per token when `last_token_only` is
    * false. Automatically injects `rope_cache_.view()` when `attn_ctx.rope_tables.empty()`.
+   *
+   * On paged KV cuBLAS only serves layers left in FP16, MoE layers on the reference op, and an FP16
+   * `lm_head` if the hidden size is not a multiple of 256. Without any, `cublas_handle` may be null.
    */
   __half* forward_logits(const ForwardBatch& batch, AttentionContext& attn_ctx,
                          cublasHandle_t cublas_handle, TransformerModelWorkspace& workspace,

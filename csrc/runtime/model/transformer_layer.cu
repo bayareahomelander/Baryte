@@ -1200,8 +1200,8 @@ void TransformerLayer::forward_paged(const __half* hidden_in, __half* hidden_out
   BARYTE_CHECK(attn_ctx.rope_tables.rotary_dim == config_.head_dim &&
                    batch.max_kv_len <= attn_ctx.rope_tables.max_seq_len,
                "TransformerLayer::forward paged KV requires RoPE tables covering every position");
-  BARYTE_CHECK(cublas_handle != nullptr && hidden_in != nullptr && hidden_out != nullptr,
-               "TransformerLayer::forward requires non-null buffers and cublas_handle");
+  BARYTE_CHECK(hidden_in != nullptr && hidden_out != nullptr,
+               "TransformerLayer::forward requires non-null buffers");
 
   const std::int64_t tokens = batch.total_tokens;
   const int tokens_i = static_cast<int>(tokens);

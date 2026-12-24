@@ -45,6 +45,7 @@ def _resolve_library_path() -> Path:
 _LIBRARY_PATH = _resolve_library_path()
 torch.ops.load_library(str(_LIBRARY_PATH))
 
+from .output_projection import output_projection
 from .quantized_kv import allocate_quantized_kv, quantized_attention, quantized_scatter
 from .select_token import select_tokens
 

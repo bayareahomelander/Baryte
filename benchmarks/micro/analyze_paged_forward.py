@@ -12,8 +12,8 @@ Add --replay 1 to trace the same forward from a CUDA graph, and --cuda-graph-tra
 kernels. They all belong to one launch call then.
 
 The capture holds several forwards back to back. Everything up to the last kernel launch belongs to
-them. Prints one JSON object and fails if the host waited or any memory was copied. Use
---allow-sync to only report, for the contiguous reference.
+them. Prints one JSON object and fails if the host waited, any memory was copied or a kernel is not
+Baryte's own, such as those of cuBLAS. Use --allow-sync to only report, for the contiguous reference.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
@@ -55,11 +56,16 @@ def analyze(db: sqlite3.Connection, allow_sync: bool = False) -> dict:
         ):
             copies[COPY_KINDS.get(kind, str(kind))] = {"count": count, "bytes": size}
     allocations = [name for name in inside if "Malloc" in name or "Free" in name]
+    names = db.execute(
+        "SELECT s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.demangledName = s.id"
+    )
+    foreign = Counter(name for (name,) in names if "baryte::" not in name)
     busy = sum(end - start for start, end, _ in kernels)
     span = max(end for _, end, _ in kernels) - kernels[0][0]
     return {
         "forwards": FORWARDS,
         "kernels_per_forward": len(kernels) / FORWARDS,
+        "foreign_kernels": dict(foreign),
         "launch_calls_per_forward": len(launches) / FORWARDS,
         "launch_us_per_forward": sum(end - start for start, end in launches) / FORWARDS / 1e3,
         "host_waits": len(waits),
@@ -79,7 +85,8 @@ def main() -> int:
     with closing(sqlite3.connect(f"file:{args.trace}?mode=ro", uri=True)) as db:
         report = analyze(db, args.allow_sync)
     print(json.dumps(report, indent=2))
-    clean = not (report["host_waits"] or report["copies"] or report["device_allocations"])
+    clean = not (report["host_waits"] or report["copies"] or report["device_allocations"]
+                 or report["foreign_kernels"])
     return 0 if clean or args.allow_sync else 1
 
 

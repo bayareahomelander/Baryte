@@ -11,6 +11,9 @@ Example, on a real W4A16 checkpoint with a raw int32 token file:
 A step begins on the device with the upload of its batch and ends with token selection. It waited for
 the host if its first launch call came after the step before it had ended. Prints one JSON object and
 fails if any step did, or if anything was copied to the host. Use --allow-waits to only report.
+
+The kernels inside a graph only show up with --cuda-graph-trace=node. It then also fails if one of them is
+not Baryte's own, such as those of cuBLAS. Otherwise `foreign_kernels` is null, as the trace cannot tell.
 """
 
 from __future__ import annotations
@@ -37,8 +40,11 @@ def analyze(db: sqlite3.Connection) -> dict:
 
     names = dict(db.execute("SELECT id, value FROM StringIds"))
     # Device work as (start, end, correlation ID, name). A graph counts as one piece.
-    work = [(s, e, c, names[n]) for s, e, c, n in rows("KERNEL", "start, end, correlationId, shortName")]
-    work += [(s, e, c, "graph") for s, e, c in rows("GRAPH_TRACE", "start, end, correlationId")]
+    kernels = rows("KERNEL", "start, end, correlationId, shortName, demangledName")
+    graphs = rows("GRAPH_TRACE", "start, end, correlationId")
+    foreign = Counter(names[full] for *_, full in kernels if "baryte::" not in names[full])
+    work = [(s, e, c, names[n]) for s, e, c, n, _ in kernels]
+    work += [(s, e, c, "graph") for s, e, c in graphs]
     work += [(s, e, c, "memset") for s, e, c in rows("MEMSET", "start, end, correlationId")]
     copies = rows("MEMCPY", "start, end, correlationId, copyKind")
     work += [(s, e, c, "copy") for s, e, c, _ in copies]
@@ -79,6 +85,7 @@ def analyze(db: sqlite3.Connection) -> dict:
         "between_forwards_us_p50": statistics.median(between) / 1e3,
         "between_forwards_us_max": max(between) / 1e3,
         "device_idle_between_forwards_us_p50": statistics.median(idle) / 1e3,
+        "foreign_kernels": None if graphs else dict(foreign),
         "launch_calls_per_step": statistics.median(launches),
         "launch_us_per_step": statistics.median(launch_us),
         "host_waits_per_step": {n: k / (len(steps) - 2 * MARGIN) for n, k in sorted(waits.items())},
@@ -95,7 +102,8 @@ def main() -> int:
     with closing(sqlite3.connect(f"file:{args.trace}?mode=ro", uri=True)) as db:
         report = analyze(db)
     print(json.dumps(report, indent=2))
-    clean = not (report["steps_that_waited_for_the_host"] or report["copies_to_host"])
+    clean = not (report["steps_that_waited_for_the_host"] or report["copies_to_host"]
+                 or report["foreign_kernels"])
     return 0 if clean or args.allow_waits else 1
 
 

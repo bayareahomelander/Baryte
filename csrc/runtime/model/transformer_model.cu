@@ -14,6 +14,7 @@
 #include "kernels/elementwise/embedding.h"
 #include "kernels/elementwise/rmsnorm.h"
 #include "kernels/linear/cublas_gemm.h"
+#include "kernels/linear/output_projection.h"
 #include "kernels/w4a16/w4a16_gemm.h"
 #include "runtime/loader/tensor_convert.h"
 
@@ -93,11 +94,17 @@ std::size_t max_w4a16_splitk_bytes_up_to(std::int64_t max_m, std::int64_t out_fe
   return peak;
 }
 
+// The contiguous path stays on cuBLAS as the reference. So do hidden sizes our own kernel does not take.
 void dispatch_lm_head(const LinearWeightView& weight, const __half* x, __half* out,
-                      std::int64_t num_rows, cublasHandle_t cublas_handle, WorkspaceArena& arena,
-                      cudaStream_t stream) {
+                      std::int64_t num_rows, bool paged, cublasHandle_t cublas_handle,
+                      WorkspaceArena& arena, cudaStream_t stream) {
   BARYTE_CHECK(!weight.empty(), "dispatch_lm_head called on empty lm_head weight");
   if (weight.format == WeightFormat::FP16) {
+    if (paged && !weight.bias && weight.in_features % kernels::kOutputProjectionK == 0) {
+      kernels::launch_output_projection_f16(x, weight.fp16_weight(), out, num_rows, weight.out_features,
+                                            weight.in_features, stream);
+      return;
+    }
     kernels::launch_cublas_linear_f16(cublas_handle, x, weight.fp16_weight(), weight.bias, out,
                                       num_rows, weight.out_features, weight.in_features, stream);
     return;
@@ -413,9 +420,9 @@ __half* TransformerModel::forward_logits(const ForwardBatch& batch, AttentionCon
                                          ModelTelemetry* telemetry) const {
   BARYTE_CHECK(!embed_tokens_weight_.empty(),
                "TransformerModel::forward_logits called on empty or moved-from model");
-  BARYTE_CHECK(cublas_handle != nullptr,
-               "TransformerModel::forward_logits requires non-null cublas_handle");
   const bool paged = attn_ctx.kv_backend == KVBackend::Paged;
+  BARYTE_CHECK(paged || cublas_handle != nullptr,
+               "TransformerModel::forward_logits requires non-null cublas_handle");
   const std::int64_t batch_size = paged ? batch.num_seqs : batch.batch_size;
   const std::int64_t seq_len = batch.seq_len;
   if (paged) {
@@ -544,7 +551,7 @@ __half* TransformerModel::forward_logits(const ForwardBatch& batch, AttentionCon
   }
 
   // 5) LM head projection (aliases embed_tokens_weight_ when tie_word_embeddings=true)
-  dispatch_lm_head(lm_head_weight_view(), norm_target, out_ptr, logit_rows, cublas_handle,
+  dispatch_lm_head(lm_head_weight_view(), norm_target, out_ptr, logit_rows, paged, cublas_handle,
                    workspace.layer_workspace.arena, stream);
   if (telemetry != nullptr) {
     const std::int64_t logit_elems =

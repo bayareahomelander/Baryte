@@ -26,6 +26,7 @@ struct Engine {
   PagedKVPool pool;
   TransformerModelWorkspace workspace;
   kernels::CublasHandle cublas;
+  cublasHandle_t handle = cublas.get();
 
   Engine(const TransformerModel& m, PagedKVFormat format, int sequences, int max_tokens,
          int blocks = 0)
@@ -39,7 +40,7 @@ struct Engine {
   Halfs run(const std::vector<Row>& rows, const Tokens& ids, ModelTelemetry* telemetry = nullptr,
             bool last_token_only = false) {
     Halfs out;
-    model.forward_host_rows(rows, ids, pool, cublas.get(), workspace, out, last_token_only,
+    model.forward_host_rows(rows, ids, pool, handle, workspace, out, last_token_only,
                             stream.get(), telemetry);
     return out;
   }
@@ -363,6 +364,24 @@ TEST(PagedForward, LastTokenLogitsFollowRaggedRowEnds) {
                                  "last tokens at step " + std::to_string(step));
     }
   }
+}
+
+TEST(PagedForward, W4A16DoesNotCallCublas) {
+  // Every cuBLAS call would throw without a handle.
+  const auto prompt = random_tokens(24, 5);
+  for (const bool tied : {false, true}) {
+    const auto model = make_model({true, true, 64, false, false, tied});
+    Engine with(model, kKivi, 1, 24), without(model, kKivi, 1, 24);
+    without.handle = nullptr;
+    ASSERT_TRUE(with.manager.allocate(0) && without.manager.allocate(0));
+    EXPECT_TRUE(same_bits(with.run({{0, 24}}, prompt), without.run({{0, 24}}, prompt)));
+    EXPECT_TRUE(same_bits(with.run({{0, 1}}, {7}), without.run({{0, 1}}, {7})));
+  }
+  const auto model = make_model({true, true, 16});  // its MoE layers use the reference op
+  Engine e(model, kFp16, 1, 24);
+  e.handle = nullptr;
+  ASSERT_TRUE(e.manager.allocate(0));
+  EXPECT_THROW(e.run({{0, 24}}, prompt), std::runtime_error);
 }
 
 TEST(PagedForward, SameBatchRepeatsBitForBit) {

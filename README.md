@@ -18,6 +18,9 @@ kernels and the checkpoint format may change.
   being guessed.
 - **Hand-written W4A16 kernels**: a GEMV for small batches (M <= 8) and Tensor Core
   GEMMs for Turing (SM 7.5) and Ada (SM 8.9), with split-K.
+- **A hand-written FP16 output projection** from hidden states to logits, for the same two
+  GPU generations and hidden sizes that are a multiple of 256. With it, no cuBLAS kernel
+  is left in a W4A16 decode step.
 - **A fused four-stage W4A16 MoE pipeline**: router top-k softmax, token alignment
   into GPU-resident tile queues, grouped gate/up projection with SwiGLU, and grouped
   down projection with atomic or deterministic scatter-reduce.
@@ -38,7 +41,7 @@ Not yet: continuous batching is a C++ class without a server or command-line fro
 and `baryte_generate` serves one prompt at a time, sampling on the host. It defaults to
 the slower reference path; `--kv` selects the paged one. The fused pipeline and the
 graphs need W4A16 experts and 64 or 128 of them, and other models use the reference MoE
-block. The FP16 output projection still runs on cuBLAS.
+block. The reference path and layers kept in FP16 use cuBLAS.
 
 ### Design
 

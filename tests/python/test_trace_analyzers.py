@@ -16,7 +16,7 @@ class Trace:
     def __init__(self):
         self.db = sqlite3.connect(":memory:")
         self.db.execute("CREATE TABLE StringIds (id INTEGER, value TEXT)")
-        for kind, columns in (("KERNEL", "start, end, correlationId, shortName"),
+        for kind, columns in (("KERNEL", "start, end, correlationId, shortName, demangledName"),
                               ("GRAPH_TRACE", "start, end, correlationId"),
                               ("MEMSET", "start, end, correlationId"),
                               ("MEMCPY", "start, end, correlationId, copyKind, bytes"),
@@ -39,8 +39,9 @@ class Trace:
         self.add("RUNTIME", start * US, (start + duration) * US, self.calls, self.name(name))
         return self.calls
 
-    def kernel(self, name, start, end, call):
-        self.add("KERNEL", start * US, end * US, call, self.name(name))
+    def kernel(self, name, start, end, call, full=None):
+        full = full or f"void baryte::kernels::<unnamed>::{name}(int)"
+        self.add("KERNEL", start * US, end * US, call, self.name(name), self.name(full))
 
 
 def forward_trace(replayed, per_forward=5):
@@ -58,7 +59,16 @@ def test_forwards_from_graphs_and_kernel_by_kernel():
     assert eager["kernels_per_forward"] == graph["kernels_per_forward"] == 5
     assert eager["launch_calls_per_forward"] == 5 and graph["launch_calls_per_forward"] == 1
     for report in eager, graph:
-        assert not (report["host_waits"] or report["copies"] or report["device_allocations"])
+        assert not (report["host_waits"] or report["copies"] or report["device_allocations"]
+                    or report["foreign_kernels"])
+
+
+def test_forward_with_a_kernel_of_somebody_else():
+    t = forward_trace(False)
+    for f in range(forwards.FORWARDS):
+        at = 1000 * f + 600
+        t.kernel("Kernel2", at, at + 50, t.call("cudaLaunchKernel_v7000", 10 * f + 6, 1), "Kernel2")
+    assert forwards.analyze(t.db)["foreign_kernels"] == {"Kernel2": 4}
 
 
 def test_forward_with_waits_copies_or_missing_calls():
@@ -107,6 +117,7 @@ def test_decode_steps_launched_ahead(replayed):
     assert report["steps_that_waited_for_the_host"] == 0
     assert report["launched_ahead_ms_min"] == pytest.approx(0.78)
     assert report["launch_calls_per_step"] == (3 if replayed else 5)
+    assert report["foreign_kernels"] == (None if replayed else {})
     assert report["host_waits_per_step"] == {"cudaEventSynchronize": pytest.approx(1, abs=0.2)}
     if replayed:
         assert report["between_forwards_us_p50"] == pytest.approx(48)
@@ -117,6 +128,13 @@ def test_decode_step_that_waited_is_found():
     report = steps.analyze(decode_trace(late_step=6).db)
     assert report["steps_that_waited_for_the_host"] == 1
     assert report["launched_ahead_ms_min"] < 0
+
+
+def test_decode_step_with_a_kernel_of_somebody_else():
+    t = decode_trace(replayed=False)
+    assert not steps.analyze(t.db)["foreign_kernels"]
+    t.kernel("Kernel2", 4902, 4906, t.call("cudaLaunchKernel_v7000", 4210, 1), "Kernel2")
+    assert steps.analyze(t.db)["foreign_kernels"] == {"Kernel2": 1}
 
 
 def test_decode_trace_with_a_copy_to_the_host_or_without_steps():
